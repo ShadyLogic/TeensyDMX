@@ -9,6 +9,11 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+* Added the `rdm` packet codec, asynchronous controller queue, bounded UID
+  discovery, root-device responder, and bidirectional Teensy UART transport.
+  Includes DMX scheduling/reception, deferred application PID handlers,
+  controller and responder examples, host tests, and example build environments.
+  See `extras/rdm.md` for supported scope and hardware validation requirements.
 * Provided an option to replace internal use of the Teensy library's
   `IntervalTimer` API with our own custom `PeriodicTimer` API (see
   v4.1.0-beta.2). This improves transmitted BREAK time accuracy (when using a

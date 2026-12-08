@@ -1,6 +1,6 @@
 /*
- * Library for doing DMX on a Teensy. Note that transmit and receive can't
- * be done on the same serial port.
+ * Library for doing DMX on a Teensy. Sender and Receiver require separate
+ * serial ports. See RDMPort.h for bidirectional, half-duplex DMX/RDM.
  *
  * (c) 2017-2023 Shawn Silverman
  */
@@ -41,6 +41,10 @@
 
 namespace qindesign {
 namespace teensydmx {
+
+namespace rdm {
+class TeensyPort;
+}
 
 // The maximum size of a DMX packet, including the start code.
 constexpr int kMaxDMXPacketSize = 513;
@@ -437,6 +441,11 @@ class Receiver final : public TeensyDMX {
   ErrorStats errorStats() const;
 
  private:
+  friend class rdm::TeensyPort;
+  rdm::TeensyPort *rdmPort_ = nullptr;
+  void transmitComplete();
+  void receiveHardwareError();
+
   // State that tracks where we are in the receive process.
   enum class RecvStates {
     kBreak,     // BREAK

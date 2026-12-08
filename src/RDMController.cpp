@@ -1,0 +1,360 @@
+#include "RDMController.h"
+
+#include <algorithm>
+
+namespace qindesign {
+namespace teensydmx {
+namespace rdm {
+
+namespace {
+constexpr uint32_t kResponseTimeout = 35000;
+constexpr uint32_t kDiscoveryTimeout = 5800;
+constexpr uint32_t kBroadcastWait = 2800;
+constexpr uint32_t kResponseStartTimeout = 2800;
+constexpr uint32_t kReceiveDetectionAllowance = 100;
+constexpr uint32_t kPacketSpacing = 3000;
+constexpr uint32_t kTransactionTimeout = 30000000;
+constexpr uint8_t kMaxContinuations = 64;
+}  // namespace
+
+bool Controller::get(UID destination, uint16_t parameter, uint16_t subDevice,
+                     Callback callback, void *context,
+                     const uint8_t *data, size_t size) {
+  return enqueue(CommandClass::kGet, destination, parameter, subDevice,
+                 data, size, callback, context);
+}
+
+bool Controller::set(UID destination, uint16_t parameter, uint16_t subDevice,
+                     const uint8_t *data, size_t size, Callback callback,
+                     void *context) {
+  return enqueue(CommandClass::kSet, destination, parameter, subDevice,
+                 data, size, callback, context);
+}
+
+bool Controller::discoveryCommand(UID destination, uint16_t parameter,
+                                  const uint8_t *data, size_t size,
+                                  Callback callback, void *context) {
+  if ((parameter == pid::kDiscUniqueBranch &&
+       (size != 12 || destination != UID::broadcast())) ||
+      ((parameter == pid::kDiscMute || parameter == pid::kDiscUnMute) &&
+       size != 0) ||
+      (parameter != pid::kDiscUniqueBranch && parameter != pid::kDiscMute &&
+       parameter != pid::kDiscUnMute)) {
+    return false;
+  }
+  return enqueue(CommandClass::kDiscovery, destination, parameter, 0,
+                 data, size, callback, context);
+}
+
+bool Controller::enqueue(CommandClass command, UID destination,
+                         uint16_t parameter, uint16_t subDevice,
+                         const uint8_t *data, size_t size,
+                         Callback callback, void *context) {
+  if (cancelling_ || queued_ == kQueueSize || size > kMaxDataSize ||
+      (size > 0 && data == nullptr) || uid_.isBroadcast() || uid_.value() == 0 ||
+      (subDevice > 0x0200 && subDevice != 0xffff) ||
+      (command == CommandClass::kGet &&
+       (destination.isBroadcast() || subDevice == 0xffff))) {
+    return false;
+  }
+  Request &request = queue_[(head_ + queued_) % kQueueSize];
+  request.message = Message{};
+  Message &message = request.message;
+  message.source = uid_;
+  message.destination = destination;
+  message.commandClass = command;
+  message.parameter = parameter;
+  message.subDevice = subDevice;
+  message.dataLength = size;
+  if (size > 0) {
+    std::copy_n(data, size, message.data);
+  }
+  request.callback = callback;
+  request.context = context;
+  ++queued_;
+  return true;
+}
+
+bool Controller::setDMX(const uint8_t *data, size_t size, uint32_t period) {
+  if (size > sizeof(dmx_) || (size > 0 && (data == nullptr || data[0] != 0)) ||
+      period < 25000 || period > 1000000) {
+    return false;
+  }
+  if (size > 0) {
+    std::copy_n(data, size, dmx_);
+  }
+  dmxSize_ = size;
+  dmxPeriod_ = period;
+  return true;
+}
+
+bool Controller::discoveryBranch() const {
+  return wireRequest_.commandClass == CommandClass::kDiscovery &&
+         wireRequest_.parameter == pid::kDiscUniqueBranch;
+}
+
+void Controller::sendRequest() {
+  wireRequest_.transaction = transaction_++;
+  transport_.listenForDiscovery(discoveryBranch());
+  transport_.clear();
+  size_t size = encode(wireRequest_, packet_, sizeof(packet_));
+  if (size == 0 || !transport_.send(packet_, size, true)) {
+    finish(Status::kTransportError);
+    return;
+  }
+  invalid_ = false;
+  yieldDMX_ = false;
+  state_ = State::kTransmitting;
+}
+
+void Controller::finish(Status status) {
+  // Cancelling the API request cannot cancel a responder already using the
+  // wire. Reserve its remaining response window before resuming bus output.
+  const bool waitForCancelledResponse = status == Status::kCancelled &&
+      (state_ == State::kTransmitting || state_ == State::kWaiting);
+  result_.status = status;
+  Callback callback = active_.callback;
+  void *context = active_.context;
+  state_ = State::kIdle;
+  draining_ = transport_.transmitting();
+  drainResponseWait_ = draining_ && waitForCancelledResponse;
+  transport_.listenForDiscovery(false);
+  notBefore_ = transport_.now() + kPacketSpacing +
+               (waitForCancelledResponse ? kResponseTimeout : 0);
+  guard_ = true;
+  if (callback != nullptr) {
+    callback(result_, context);
+  }
+}
+
+void Controller::response(const Message &message) {
+  if (!matchesResponse(wireRequest_, message)) {
+    invalid_ = true;
+    return;
+  }
+  if (wireRequest_.parameter == pid::kQueuedMessage &&
+      active_.message.parameter != pid::kQueuedMessage &&
+      message.parameter != pid::kQueuedMessage &&
+      (message.parameter != active_.message.parameter ||
+       message.commandClass != static_cast<CommandClass>(
+           static_cast<uint8_t>(active_.message.commandClass) + 1))) {
+    invalid_ = true;
+    return;
+  }
+  result_.response = message;
+  const ResponseType type = static_cast<ResponseType>(message.portOrResponseType);
+  if (type == ResponseType::kNackReason) {
+    if (message.dataLength != 2) {
+      finish(Status::kInvalidResponse);
+      return;
+    }
+    result_.nackReason = read16(message.data);
+    finish(Status::kNack);
+    return;
+  }
+  if (type == ResponseType::kAckTimer) {
+    if (message.dataLength != 2 || ++continuations_ > kMaxContinuations) {
+      finish(Status::kInvalidResponse);
+      return;
+    }
+    const uint32_t delay = uint32_t{read16(message.data)} * 100000;
+    if (delay > kTransactionTimeout ||
+        transport_.now() - started_ + delay > kTransactionTimeout) {
+      finish(Status::kTimeout);
+      return;
+    }
+    due_ = transport_.now() + std::max(delay, kPacketSpacing);
+    wireRequest_ = active_.message;
+    wireRequest_.commandClass = CommandClass::kGet;
+    wireRequest_.parameter = pid::kQueuedMessage;
+    wireRequest_.dataLength = 1;
+    wireRequest_.data[0] = static_cast<uint8_t>(StatusType::kAdvisory);
+    state_ = State::kDelay;
+    return;
+  }
+  if (result_.dataLength + message.dataLength > sizeof(result_.data)) {
+    finish(Status::kBufferFull);
+    return;
+  }
+  std::copy_n(message.data, message.dataLength,
+              result_.data + result_.dataLength);
+  result_.dataLength += message.dataLength;
+  if (type == ResponseType::kAckOverflow) {
+    if (active_.message.commandClass != CommandClass::kGet ||
+        ++continuations_ > kMaxContinuations || message.dataLength == 0) {
+      finish(Status::kInvalidResponse);
+      return;
+    }
+    wireRequest_ = active_.message;
+    due_ = transport_.now() + kPacketSpacing;
+    state_ = State::kDelay;
+    return;
+  }
+  finish(Status::kSuccess);
+}
+
+void Controller::poll() {
+  if (polling_ || cancelling_) {
+    return;
+  }
+  struct PollGuard {
+    explicit PollGuard(bool &flag) : flag_(flag) { flag_ = true; }
+    ~PollGuard() { flag_ = false; }
+    bool &flag_;
+  } pollGuard(polling_);
+  const uint32_t time = transport_.now();
+  if (!transport_.healthy()) {
+    if (state_ != State::kIdle) {
+      finish(Status::kTransportError);
+    } else if (queued_ > 0) {
+      active_ = queue_[head_];
+      head_ = (head_ + 1) % kQueueSize;
+      --queued_;
+      result_ = Result{};
+      finish(Status::kTransportError);
+    }
+    return;
+  }
+  if (dmxTransmitting_ || draining_) {
+    if (transport_.transmitting()) {
+      return;
+    }
+    if (dmxTransmitting_) {
+      yieldDMX_ = true;
+    }
+    dmxTransmitting_ = false;
+    draining_ = false;
+    notBefore_ = transport_.lastTransmitEnd() + kPacketSpacing +
+                 (drainResponseWait_ ? kResponseTimeout : 0);
+    drainResponseWait_ = false;
+    guard_ = true;
+  }
+  if (state_ != State::kIdle && time - started_ >= kTransactionTimeout &&
+      !transport_.transmitting()) {
+    finish(Status::kTimeout);
+    return;
+  }
+  if (state_ == State::kTransmitting) {
+    if (transport_.transmitting()) {
+      return;
+    }
+    waitStarted_ = transport_.lastTransmitEnd();
+    state_ = State::kWaiting;
+  }
+  if (state_ == State::kWaiting) {
+    const bool started = transport_.receiveStarted();
+    const bool late = started &&
+        transport_.receiveStart() - waitStarted_ > kResponseStartTimeout;
+    bool error = false;
+    const size_t size = transport_.receive(packet_, sizeof(packet_), &error);
+    const bool tooLong = size > 0 &&
+        transport_.lastReceiveEnd() - waitStarted_ > kResponseTimeout;
+    invalid_ |= error || late || tooLong;
+    if (discoveryBranch()) {
+      if (size > 0 || error) {
+        UID uid;
+        if (!error && !late && decodeDiscovery(packet_, size, &uid)) {
+          result_.discoveredUID = uid;
+          finish(Status::kSuccess);
+        } else {
+          finish(Status::kCollision);
+        }
+        return;
+      }
+    } else if (size > 0) {
+      Message message;
+      if (!error && !late && !tooLong && decode(packet_, size, &message)) {
+        response(message);
+        if (state_ != State::kWaiting) {
+          return;
+        }
+      } else {
+        invalid_ = true;
+      }
+    }
+    const bool broadcast = (wireRequest_.destination.isBroadcast() ||
+                            wireRequest_.subDevice == 0xffff) &&
+                           !discoveryBranch();
+    const uint32_t timeout = broadcast ? kBroadcastWait :
+        (started ? (discoveryBranch() ? kDiscoveryTimeout : kResponseTimeout) :
+                   kResponseStartTimeout + kReceiveDetectionAllowance);
+    if (time - waitStarted_ < timeout) {
+      return;
+    }
+    if (broadcast) {
+      finish(Status::kBroadcast);
+    } else if (!invalid_ && active_.message.commandClass == CommandClass::kGet &&
+               continuations_ == 0 && retries_++ < 2) {
+      due_ = time + kPacketSpacing;
+      state_ = State::kDelay;
+    } else {
+      finish(invalid_ ? Status::kInvalidResponse : Status::kTimeout);
+    }
+    return;
+  }
+  if (transport_.transmitting() || (guard_ && !reached(time, notBefore_))) {
+    return;
+  }
+  guard_ = false;
+  // Give overdue DMX priority, but let one ready RDM request follow each DMX
+  // frame. A full universe plus the bus guard can exceed the refresh period;
+  // without this yield, continuously overdue DMX would starve RDM entirely.
+  const bool rdmReady = (state_ == State::kIdle && queued_ > 0) ||
+      state_ == State::kSend || (state_ == State::kDelay && reached(time, due_));
+  if (dmxSize_ > 0 && time - lastDMX_ >= dmxPeriod_ &&
+      !(yieldDMX_ && rdmReady)) {
+    transport_.listenForDiscovery(false);
+    transport_.clear();
+    if (transport_.send(dmx_, dmxSize_, true)) {
+      lastDMX_ = time;
+      dmxTransmitting_ = true;
+    }
+    return;
+  }
+  if (state_ == State::kIdle && queued_ > 0) {
+    active_ = queue_[head_];
+    head_ = (head_ + 1) % kQueueSize;
+    --queued_;
+    wireRequest_ = active_.message;
+    result_ = Result{};
+    retries_ = 0;
+    continuations_ = 0;
+    started_ = time;
+    state_ = State::kSend;
+  }
+  if (state_ == State::kSend ||
+      (state_ == State::kDelay && reached(time, due_))) {
+    sendRequest();
+  }
+}
+
+void Controller::cancel(void *context) {
+  if (cancelling_) {
+    return;
+  }
+  cancelling_ = true;
+  if (state_ != State::kIdle && active_.context == context) {
+    finish(Status::kCancelled);
+  }
+  const size_t count = queued_;
+  for (size_t i = 0; i < count; ++i) {
+    Request request = queue_[head_];
+    head_ = (head_ + 1) % kQueueSize;
+    --queued_;
+    if (request.context == context) {
+      if (request.callback != nullptr) {
+        Result cancelled;
+        cancelled.status = Status::kCancelled;
+        request.callback(cancelled, context);
+      }
+    } else {
+      queue_[(head_ + queued_) % kQueueSize] = request;
+      ++queued_;
+    }
+  }
+  cancelling_ = false;
+}
+
+}  // namespace rdm
+}  // namespace teensydmx
+}  // namespace qindesign

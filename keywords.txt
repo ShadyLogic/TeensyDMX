@@ -11,6 +11,10 @@ Sender	KEYWORD1
 Responder	KEYWORD1
 PacketStats	KEYWORD1
 ErrorStats	KEYWORD1
+UID	KEYWORD1
+TeensyPort	KEYWORD1
+Controller	KEYWORD1
+Discovery	KEYWORD1
 
 #######################################
 # Methods and Functions (KEYWORD2)

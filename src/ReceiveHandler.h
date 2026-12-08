@@ -49,6 +49,12 @@ class ReceiveHandler {
   // Sends a synchronous BREAK and MAB.
   virtual void txBreak(uint32_t breakTime, uint32_t mabTime) const = 0;
 
+  // Nonblocking transmission used by the bidirectional RDM port. The caller
+  // owns the buffer until Receiver::transmitComplete() is called from the ISR.
+  virtual void startTX(const uint8_t *data, int size) const = 0;
+  virtual void setTXInvert(bool invert) const = 0;
+  virtual void setRXEnabled(bool enabled) const = 0;
+
  protected:
   ReceiveHandler(int serialIndex, Receiver *receiver)
       : serialIndex_(serialIndex),
@@ -56,6 +62,8 @@ class ReceiveHandler {
 
   const int serialIndex_;
   Receiver *receiver_;
+  mutable const uint8_t *txData_ = nullptr;
+  mutable int txRemaining_ = 0;
 };
 
 }  // namespace teensydmx

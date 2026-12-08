@@ -2,6 +2,7 @@
 // (c) 2017-2023 Shawn Silverman
 
 #include "TeensyDMX.h"
+#include "RDMPort.h"
 
 // C++ includes
 #include <algorithm>
@@ -614,6 +615,10 @@ void Receiver::idleTimerCallback() {
 }
 
 void Receiver::receiveIdle(uint32_t eventTime) {
+  if (rdmPort_ != nullptr) {
+    rdmPort_->receiveIdle(eventTime);
+    return;
+  }
   switch (state_) {
     case RecvStates::kBreak:
       if (seenMABStart_) {
@@ -667,6 +672,10 @@ void Receiver::receiveIdle(uint32_t eventTime) {
 }
 
 void Receiver::receivePotentialBreak(uint32_t eventTime) {
+  if (rdmPort_ != nullptr) {
+    rdmPort_->receiveBreak(eventTime);
+    return;
+  }
   intervalTimer_.end();
 
   // A potential BREAK is detected when a stop bit is expected but not
@@ -690,6 +699,10 @@ void Receiver::receivePotentialBreak(uint32_t eventTime) {
 }
 
 void Receiver::receiveBadBreak() {
+  if (rdmPort_ != nullptr) {
+    rdmPort_->receiveError();
+    return;
+  }
   intervalTimer_.end();
 
   // Not a BREAK
@@ -708,6 +721,10 @@ void Receiver::receiveBadBreak() {
 }
 
 void Receiver::receiveByte(uint8_t b, uint32_t eopTime) {
+  if (rdmPort_ != nullptr) {
+    rdmPort_->receiveByte(b, eopTime);
+    return;
+  }
   intervalTimer_.end();
 
   // Bad BREAKs are detected when BREAK + MAB + character time is too short
@@ -929,6 +946,18 @@ void Receiver::receiveByte(uint8_t b, uint32_t eopTime) {
   }
   receiveHandler_->txData(responderOutBuf_.get(), respLen);
   setTXNotRX(false);
+}
+
+void Receiver::transmitComplete() {
+  if (rdmPort_ != nullptr) {
+    rdmPort_->transmitComplete();
+  }
+}
+
+void Receiver::receiveHardwareError() {
+  if (rdmPort_ != nullptr) {
+    rdmPort_->receiveError();
+  }
 }
 
 void Receiver::setConnected(bool flag) {

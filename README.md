@@ -53,6 +53,11 @@ Teensy LC, and Teensy 4. It follows the
 
 ## Features
 
+RDM controller transactions, discovery, and a root-device responder are available
+through the new `rdm` API. See [RDM usage and implementation limits](extras/rdm.md)
+and the `RDMController`, `RDMControllerLC`, and `RDMResponder` examples. Physical
+timing and interoperability still require hardware validation.
+
 Some notable features of this library:
 
 1. Teensy's default serial buffer isn't used; the data goes directly to/from
@@ -758,6 +763,10 @@ The status-returning functions are as follows:
 ## Technical notes
 
 ### Simultaneous transmit and receive
+
+The separate `rdm::TeensyPort` API supports half-duplex controller transactions
+and responder operation on one UART. See [RDM](extras/rdm.md). The following
+restriction applies to the independent `Sender` and `Receiver` APIs.
 
 The same serial port can't be used for simultaneous transmit and receive. This
 is because the library uses the serial port hardware for data instead of direct

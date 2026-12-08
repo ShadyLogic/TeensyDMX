@@ -87,6 +87,24 @@ int LPUARTReceiveHandler::priority() const {
 void LPUARTReceiveHandler::irqHandler() const {
   uint32_t status = port_->STAT;
 
+  if ((status & LPUART_STAT_OR) != 0) {
+    receiver_->receiveHardwareError();
+    port_->STAT |= LPUART_STAT_OR;
+  }
+
+  if ((port_->CTRL & LPUART_CTRL_TIE) != 0 &&
+      (status & LPUART_STAT_TDRE) != 0) {
+    port_->DATA = *txData_++;
+    if (--txRemaining_ == 0) {
+      port_->CTRL = (port_->CTRL & ~LPUART_CTRL_TIE) | LPUART_CTRL_TCIE;
+    }
+  } else if ((port_->CTRL & LPUART_CTRL_TCIE) != 0 &&
+             (status & LPUART_STAT_TC) != 0) {
+    port_->CTRL &= ~LPUART_CTRL_TCIE;
+    receiver_->transmitComplete();
+    return;
+  }
+
   uint32_t eventTime = micros();
 
   // A framing error likely indicates a BREAK, but it could also mean that there
@@ -153,6 +171,39 @@ void LPUARTReceiveHandler::irqHandler() const {
     port_->STAT |= LPUART_STAT_IDLE;  // Clear the flag
   }
 #endif  // __IMXRT1062__ || __IMXRT1052__
+}
+
+void LPUARTReceiveHandler::startTX(const uint8_t *data, int size) const {
+  txData_ = data;
+  txRemaining_ = size;
+  port_->CTRL = (port_->CTRL & ~LPUART_CTRL_TCIE) | LPUART_CTRL_TIE;
+}
+
+void LPUARTReceiveHandler::setTXInvert(bool invert) const {
+  if (invert) {
+    port_->CTRL |= LPUART_CTRL_TXINV;
+  } else {
+    port_->CTRL &= ~LPUART_CTRL_TXINV;
+  }
+}
+
+void LPUARTReceiveHandler::setRXEnabled(bool enabled) const {
+  if (enabled) {
+#if defined(__IMXRT1062__) || defined(__IMXRT1052__)
+    // RXWATER zero requests an interrupt as soon as one byte is available.
+    port_->WATER &= ~(uint32_t{0x03} << 16);
+#endif
+    port_->CTRL |= LPUART_CTRL_RE | LPUART_CTRL_RIE |
+                   LPUART_CTRL_ILIE | LPUART_CTRL_FEIE;
+  } else {
+    port_->CTRL &= ~(LPUART_CTRL_RE | LPUART_CTRL_RIE |
+                     LPUART_CTRL_ILIE | LPUART_CTRL_FEIE);
+    (void)port_->DATA;
+#if defined(__IMXRT1062__) || defined(__IMXRT1052__)
+    port_->FIFO |= LPUART_FIFO_RXFLUSH;
+#endif
+    port_->STAT |= LPUART_STAT_FE | LPUART_STAT_OR | LPUART_STAT_IDLE;
+  }
 }
 
 void LPUARTReceiveHandler::txData(const uint8_t *b, int len) const {

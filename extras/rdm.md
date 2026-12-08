@@ -1,0 +1,233 @@
+# RDM
+
+The RDM API lives in `qindesign::teensydmx::rdm`. It provides controller
+transactions, UID discovery, a root-device responder, and a bidirectional Teensy
+UART transport. Include the headers for the components your application uses:
+
+| Header | Purpose |
+| --- | --- |
+| `RDM.h` | UIDs, messages, packet codec, transport interface |
+| `RDMPort.h` | Interrupt-driven UART transport and DMX reception |
+| `RDMController.h` | Request queue, response handling, DMX scheduling |
+| `RDMDiscovery.h` | Bounded UID range search |
+| `RDMResponder.h` | Discovery responses, built-in PIDs, application handlers |
+
+This implementation has software tests and cross-board build coverage. Physical
+timing, electrical behavior, interoperability, and E1.20 compliance have not
+been verified on hardware. It is not a certification claim. Optional RDM PID
+families and RDMnet are outside the built-in responder's scope.
+
+## Hardware and port ownership
+
+Use a bidirectional RS-485 transceiver with its RX output connected to the
+Teensy's RX pin and its TX input connected to the Teensy's TX pin. Provide the
+normal DMX termination and biasing appropriate to your interface. A transmit-only
+DMX adapter cannot receive RDM replies.
+
+`TeensyPort::begin()` requires a direction callback. It receives `true` to drive
+the bus and `false` to listen. If DE and active-low /RE are tied together, a high
+GPIO selects transmit and a low GPIO selects receive. Interfaces with separate
+enable signals should set both appropriately in this callback. The callback must
+be short and interrupt-safe.
+
+The port exclusively owns the UART. Do not start a `Sender`, another `Receiver`,
+another RDM port, or ordinary `HardwareSerial` operations on that UART while it
+is active. Use a different serial port for debug output. RDM controller and
+responder roles are separate bus roles; do not attach a responder to the
+controller's port.
+
+One PIT timer is reserved by `begin()` and released by `end()`. Startup fails
+if no timer is available. Both existing timer backends are supported. The UART
+remains configured throughout transactions; direction changes do not restart it.
+
+## Controller
+
+See [RDMController](../examples/RDMController/RDMController.ino) for a complete
+example that discovers devices and reads `DEVICE_INFO` while refreshing DMX.
+
+```cpp
+namespace rdm = ::qindesign::teensydmx::rdm;
+rdm::TeensyPort port{Serial1};
+// Replace example UIDs with your assigned manufacturer ID and unique device IDs.
+rdm::Controller controller{port, rdm::UID(0x7ff0, 1)};
+
+void completed(const rdm::Controller::Result &result, void *) {
+  if (result.status == rdm::Controller::Status::kSuccess) {
+    // Process result.data[0..result.dataLength).
+  }
+}
+
+// After port.begin(directionCallback):
+// controller.get(rdm::UID(0x7ff0, 2), rdm::pid::kDeviceInfo, 0, completed);
+// Call controller.poll() frequently from loop().
+```
+
+`get()`, `set()`, and `discoveryCommand()` copy the request and return whether it
+was accepted. A full queue or invalid argument returns `false` without invoking
+the callback. Each accepted request gets one completion callback unless its
+owning controller is destroyed before completion. The transport must outlive
+the controller. Callback contexts must remain alive until completion or
+`cancel(context)`.
+
+Call `poll()` frequently; it never waits for wire transmission. All completion
+callbacks run in the foreground. A result reference is valid only during its
+callback. Callbacks may enqueue requests; recursive `poll()` calls are ignored.
+Use `cancel(context)` to cancel both queued and active requests for a particular
+context. Cancellation lets a packet already on the wire finish and reserves the
+remaining response window before another packet can start.
+
+Responses are checked for checksum, lengths, addresses, transaction number,
+command class, subdevice, PID, and response type. GET timeouts permit two retries
+before failing. SET requests are never automatically retried because a lost
+acknowledgment does not establish whether the operation took effect. Broadcast
+SET requests, including manufacturer broadcasts and all-subdevice SETs, finish
+without expecting a reply. Broadcast GETs are rejected.
+
+`ACK_TIMER` schedules a subsequent `QUEUED_MESSAGE` GET with `STATUS_ADVISORY`;
+`ACK_OVERFLOW` accumulates
+GET response fragments. NACK reasons are returned separately. Aggregation is
+bounded by the response buffer, follow-ups are limited to 64, and one logical
+transaction is limited to 30 seconds. Exceeding a limit produces an explicit
+failure instead of allocating more memory or polling indefinitely. A request
+whose timer exceeds that transaction budget fails with `kTimeout`.
+
+The controller accepts response starts within 2.8ms of the request end, with
+100us additional detection allowance before declaring silence. Normal packet
+completion is bounded at 35ms, allowing maximum-length packets with inter-slot
+gaps. Discovery collection is bounded at 5.8ms. Subsequent controller packets
+have a conservative 3ms guard interval. These are implementation limits; hardware
+validation against the intended E1.20 revision is still required.
+
+`setDMX()` copies a frame, including its zero start code, into a separate buffer.
+The scheduler gives overdue DMX priority between RDM transactions and during
+ACK_TIMER delays. It never interrupts an RDM exchange. The refresh period is a
+target, not a guarantee when responders use the bus or the application calls
+`poll()` infrequently. After each DMX frame, a ready RDM request gets a turn even
+if DMX is already overdue, so a full universe cannot starve RDM. Pass size zero
+to disable background DMX.
+
+## Discovery
+
+`Discovery::start()` takes a caller-owned UID array, device and completion
+callbacks, and an optional probe budget. The UID array must outlive discovery.
+Call both `controller.poll()` and `discovery.poll()` in the main loop.
+
+Discovery sends broadcast unmute three times, searches UID ranges, splits
+collisions, and confirms mute before recording a device. A successfully muted
+range is searched again so that devices behind proxies can be revealed.
+Silence and failed mute operations have bounded retries. Devices which reply
+outside a range, acknowledge mute but continue replying, or produce an
+unsplittable collision cannot trap the search in an infinite loop.
+
+The completion status distinguishes a complete search, cancellation, insufficient
+device storage, and an incomplete search. The default budget is 4096 commands
+and the range stack has 49 entries. A difficult or broken network may require a
+larger command budget. An incomplete result must not be presented as an exhaustive
+device list. `cancel()` leaves already discovered devices in the caller's array;
+it does not automatically unmute the bus.
+
+## Responder
+
+See [RDMResponder](../examples/RDMResponder/RDMResponder.ino). Configure a
+`Responder::DeviceInfo`, register custom handlers, call `responder.begin()`, and
+attach `Responder::processPacket` to the port before calling `port.begin()`.
+The responder must outlive its attachment; detach with
+`port.setRequestHandler(nullptr, nullptr)` before destroying it.
+
+Built-in root-device functionality includes:
+
+* UID-range discovery and mute/unmute state.
+* `DEVICE_INFO`, `SUPPORTED_PARAMETERS`, and empty `STATUS_MESSAGES`.
+* Manufacturer, model, software-version, and device labels.
+* `DEVICE_LABEL` GET/SET and `IDENTIFY_DEVICE` GET/SET.
+* `DMX_START_ADDRESS` GET/SET when the device has a nonzero footprint.
+* Address, parameter-length, command-class, and subdevice validation with NACKs.
+
+This responder represents one root device, one personality, and no subdevices,
+sensors, or proxies. Its device information reports that scope. Additional
+device-specific behavior belongs in registered PID handlers. A UID must be
+stable and unique; the application supplies it. Settings are held in RAM;
+persistence is the application's responsibility.
+
+Built-in requests are handled with bounded work in the UART interrupt so that
+response timing does not depend on main-loop latency. Application PID handlers
+run only from `responder.poll()`. An initial custom request is stored and replied
+to with `ACK_TIMER`; its result is returned through `QUEUED_MESSAGE`. There is one
+deferred-operation slot. Competing requests receive `NR_BUFFER_FULL` instead of
+overwriting pending work. Broadcast custom SETs execute in `poll()` and leave no
+queued reply. The latest queued reply is cached for `STATUS_GET_LAST_MESSAGE`
+recovery. Call `poll()` even when no application changes are expected.
+
+Custom handlers fill response type, parameter-data length, and parameter data.
+Request-correlating header fields are restored by the library. Use
+`Responder::nack()` for failures. `ACK_OVERFLOW` handlers must maintain their own
+fragment cursor across repeated GETs. The library manages ACK_TIMER; a handler
+returns a final ACK, NACK, or overflow fragment. The API limits each message to 231 data
+bytes and supports eight registered custom PIDs. Built-in PIDs cannot be replaced.
+PID-specific metadata, such as `PARAMETER_DESCRIPTION`, may be registered by the
+application when needed.
+
+Configuration-change callbacks also run from `poll()`. `startAddress()` and
+`identifying()` expose the current values. All foreground APIs should be called
+from one execution context; they are not general-purpose multithreaded APIs.
+
+`port.readDMX()` retrieves a complete ordinary DMX frame, or a selected channel
+range, on the same responder port. Channel zero is the start code. A frame is
+completed at the following BREAK or after a one-second idle. There is one DMX
+mailbox; unread frames are preserved while subsequent frames are discarded.
+When buffers are reduced, only the configured number of slots is retained.
+
+## Memory and Teensy LC
+
+Limits can be changed with global build flags. Use identical definitions in all
+translation units, including the library and the application:
+
+| Macro | Default | Meaning |
+| --- | --- | --- |
+| `TEENSYDMX_RDM_QUEUE_SIZE` | 4 | Waiting requests, excluding the active request |
+| `TEENSYDMX_RDM_RESPONSE_SIZE` | 1024 | Aggregated response parameter data |
+| `TEENSYDMX_RDM_DMX_SIZE` | 513 | Controller DMX storage and responder DMX mailbox |
+
+These buffers have fixed capacity. The existing Receiver and timer internals
+still allocate their hardware helper objects at startup.
+
+The complete controller/discovery example is too large for comfortable operation
+on Teensy LC's 8KB RAM. The separate
+[RDMControllerLC](../examples/RDMControllerLC/RDMControllerLC.ino) example uses
+one queued request, a 64-byte result buffer, and 25-slot DMX buffers. It addresses
+a known UID and does not instantiate discovery. Larger responses report
+`kBufferFull`. Inspect static RAM, stack, and heap use before extending an LC
+application; a successful link alone does not establish sufficient runtime RAM.
+
+## Validation
+
+Build the library for all configured boards with `pio run`. Example environments
+also link the public controller and responder APIs:
+
+```text
+pio run -e rdm_controller_teensy41 -e rdm_responder_teensy41
+pio run -e rdm_controller_teensylc
+```
+
+Run host tests with a C++14 compiler:
+
+```powershell
+./tests/run-rdm-tests.ps1 -Compiler /path/to/g++.exe
+```
+
+The tests include known discovery bytes, codec corruption, maximum lengths,
+response matching, GET retries, SET behavior, broadcasts, NACKs, queued SET
+results, overflow aggregation, queue pressure, cancellation, timer rollover,
+DMX scheduling, collision discovery, port state transitions, and responder
+turnaround. UART and timer stubs exercise the port logic but do not emulate
+register behavior, interrupt latency, or analog collisions.
+
+Before deploying, measure BREAK/MAB and driver turnaround with a scope or logic
+analyzer. Exercise discovery with several real fixtures and an RDM splitter,
+run responder interoperability tests, and repeat timing checks on each supported
+UART family under application interrupt load.
+
+Protocol references: [ESTA published standards](https://tsp.esta.org/freestandards),
+[ESTA's original E1.20 timing tables](https://tsp.esta.org/tsp/documents/docs/E1-20RDM_2006.pdf),
+and [Open Lighting discovery notes](https://wiki.openlighting.org/index.php/RDM_Discovery).
+Use the intended current E1.20 edition as the authority for compliance decisions.

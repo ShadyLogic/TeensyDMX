@@ -123,6 +123,22 @@ int UARTReceiveHandler::priority() const {
 void UARTReceiveHandler::irqHandler() const {
   uint8_t status = port_->S1;
 
+  if ((status & UART_S1_OR) != 0) {
+    receiver_->receiveHardwareError();
+  }
+
+  if ((port_->C2 & UART_C2_TIE) != 0 && (status & UART_S1_TDRE) != 0) {
+    port_->D = *txData_++;
+    if (--txRemaining_ == 0) {
+      port_->C2 = (port_->C2 & ~UART_C2_TIE) | UART_C2_TCIE;
+    }
+  } else if ((port_->C2 & UART_C2_TCIE) != 0 &&
+             (status & UART_S1_TC) != 0) {
+    port_->C2 &= ~UART_C2_TCIE;
+    receiver_->transmitComplete();
+    return;
+  }
+
   uint32_t eventTime = micros();
 
   // A framing error likely indicates a BREAK, but it could also mean that there
@@ -251,6 +267,46 @@ void UARTReceiveHandler::irqHandler() const {
     }
   }
 #endif  // KINETISK
+}
+
+void UARTReceiveHandler::startTX(const uint8_t *data, int size) const {
+  txData_ = data;
+  txRemaining_ = size;
+  port_->C2 = (port_->C2 & ~UART_C2_TCIE) | UART_C2_TIE;
+}
+
+void UARTReceiveHandler::setTXInvert(bool invert) const {
+  if (invert) {
+    port_->C3 |= UART_C3_TXINV;
+  } else {
+    port_->C3 &= ~UART_C3_TXINV;
+  }
+}
+
+void UARTReceiveHandler::setRXEnabled(bool enabled) const {
+  if (enabled) {
+#if defined(KINETISK)
+    if (rxFIFOSize_ > 1) {
+      // RDM response deadlines are measured from individual bytes. Avoid
+      // delaying the first-byte interrupt until several slots accumulate.
+      port_->RWFIFO = 1;
+    }
+#endif
+    port_->C2 |= UART_C2_RE | UART_C2_RIE | UART_C2_ILIE;
+    port_->C3 |= UART_C3_FEIE;
+  } else {
+    port_->C2 &= ~(UART_C2_RE | UART_C2_RIE | UART_C2_ILIE);
+    port_->C3 &= ~UART_C3_FEIE;
+    // Clear receive errors before flushing. Reading an empty FIFO changes
+    // its read pointer, so the flush must be the final operation.
+    (void)port_->S1;
+    (void)port_->D;
+#if defined(KINETISK)
+    if (rxFIFOSize_ > 1) {
+      port_->CFIFO = UART_CFIFO_RXFLUSH;
+    }
+#endif
+  }
 }
 
 void UARTReceiveHandler::txData(const uint8_t *b, int len) const {
