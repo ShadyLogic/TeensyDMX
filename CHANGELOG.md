@@ -39,6 +39,17 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Recover lost or invalid RDM queue replies with up to two
+  `STATUS_GET_LAST_MESSAGE` reads instead of advancing the queue again.
+  Recovered results expose `queuedReplay` and `kUncertainResponse` because the
+  cached reply's freshness cannot be proven. Recovery shares the continuation
+  and time limits and never resends a deferred SET. See
+  [#11](https://github.com/ShadyLogic/TeensyDMX/issues/11).
+* Prevent mixed RDM overflow results by rejecting unsupported explicit queue
+  overflow and recovered queued overflow before appending data. Deferred GET
+  continuations retain the original request and validate every fragment;
+  mid-transfer ACK_TIMER replies are rejected. See
+  [#12](https://github.com/ShadyLogic/TeensyDMX/issues/12).
 * Fetch deferred RDM subdevice replies through the root device's message queue
   and match the original PID, response command class, and subdevice separately
   from wire correlation. See [#2](https://github.com/ShadyLogic/TeensyDMX/issues/2).

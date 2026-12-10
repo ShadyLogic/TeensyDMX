@@ -121,6 +121,10 @@ class FakeTransport final : public rdm::Transport {
     receiveDue_ = transmitEnd_ + 200;
   }
   void delayCompletion(uint32_t delay) { receiveDue_ += delay; }
+  void corruptReply() {
+    CHECK(!incoming_.empty());
+    incoming_.back() ^= 1;  // Damage the checksum without changing the header.
+  }
   void advance(uint32_t elapsed = 100) {
     time += elapsed;
     if (!busy_ || !reached(time, transmitDue_)) {
@@ -675,8 +679,8 @@ void testQueuedResponseFailures() {
     CHECK(controller.get(kDevice, 0x8000, 0,
                           Completion::completed, &completion));
     run(transport, controller, 2000);
-    CHECK(completion.calls == 1 && transport.sent.size() == 2);
     const bool nack = failure == Failure::kNack || failure == Failure::kQueueNack;
+    CHECK(completion.calls == 1 && transport.sent.size() == (nack ? 2 : 4));
     const auto expected = failure == Failure::kSilence ?
         rdm::Controller::Status::kTimeout : (nack ?
         rdm::Controller::Status::kNack : rdm::Controller::Status::kInvalidResponse);
@@ -711,6 +715,447 @@ void testQueuedResponseCancellation() {
   CHECK(completion.calls == 1 && !controller.busy());
   CHECK(completion.result.status == rdm::Controller::Status::kCancelled);
   CHECK(queuedRequests == 1 && completion.result.dataLength == 0);
+}
+
+void testQueuedRecovery() {
+  enum class Operation { kExplicitQueue, kDeferredGet, kDeferredSet };
+  for (auto operation : {Operation::kExplicitQueue, Operation::kDeferredGet,
+                         Operation::kDeferredSet}) {
+    for (bool corrupt : {false, true}) {
+      FakeTransport transport;
+      rdm::Controller controller(transport, kController);
+      Completion completion;
+      int operations = 0, advances = 0, replays = 0;
+      rdm::Message cached;
+      transport.onRequest = [&](const rdm::Message &request) {
+        if (request.parameter != rdm::pid::kQueuedMessage) {
+          ++operations;
+          transport.inject(timerReply(request));
+          return;
+        }
+        CHECK(request.subDevice == 0 && request.dataLength == 1);
+        if (request.data[0] == 1) {
+          ++replays;
+          CHECK(advances == 1);
+          auto response = cached;
+          response.transaction = request.transaction;
+          transport.inject(response);
+          return;
+        }
+        CHECK(request.data[0] == 2);
+        ++advances;
+        cached = reply(request);
+        cached.parameter = advances == 1 ? 0x8000 : 0x8001;
+        cached.subDevice = 37;
+        cached.commandClass = operation == Operation::kDeferredSet ?
+            rdm::CommandClass::kSetResponse : rdm::CommandClass::kGetResponse;
+        cached.dataLength = 1;
+        cached.data[0] = advances == 1 ? 42 : 99;
+        if (advances == 1 && !corrupt) {
+          return;  // The responder consumed A, but its reply was lost.
+        }
+        transport.inject(cached);
+        if (advances == 1) {
+          transport.corruptReply();
+        }
+      };
+      const uint8_t status = 2;
+      if (operation == Operation::kExplicitQueue) {
+        CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                              Completion::completed, &completion, &status, 1));
+      } else if (operation == Operation::kDeferredGet) {
+        CHECK(controller.get(kDevice, 0x8000, 37,
+                              Completion::completed, &completion));
+      } else {
+        CHECK(controller.set(kDevice, 0x8000, 37, nullptr, 0,
+                              Completion::completed, &completion));
+      }
+      run(transport, controller, 3000);
+      CHECK(completion.calls == 1 && advances == 1 && replays == 1);
+      CHECK(operations == (operation == Operation::kExplicitQueue ? 0 : 1));
+      // Recovery supplies the snapshot, but cannot prove its freshness.
+      CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+      CHECK(completion.result.queuedReplay);
+      CHECK(completion.result.response.parameter == 0x8000);
+      CHECK(completion.result.response.subDevice == 37);
+      CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+
+      CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                            Completion::completed, &completion, &status, 1));
+      run(transport, controller);
+      CHECK(completion.calls == 2 && advances == 2 && replays == 1);
+      CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+      CHECK(!completion.result.queuedReplay);
+      CHECK(completion.result.response.parameter == 0x8001);
+      CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 99);
+    }
+  }
+}
+
+void testQueuedRecoveryCache() {
+  enum class Cache { kEmpty, kSameOperation, kOtherOperation };
+  for (auto cache : {Cache::kEmpty, Cache::kSameOperation, Cache::kOtherOperation}) {
+    for (bool deferred : {false, true}) {
+      FakeTransport transport;
+      rdm::Controller controller(transport, kController);
+      Completion completion;
+      int advances = 0, replays = 0, sets = 0;
+      transport.onRequest = [&](const rdm::Message &request) {
+        if (request.parameter != rdm::pid::kQueuedMessage) {
+          ++sets;
+          transport.inject(timerReply(request));
+          return;
+        }
+        auto response = reply(request);
+        response.parameter = 0x8000;
+        response.commandClass = deferred ? rdm::CommandClass::kSetResponse :
+                                          rdm::CommandClass::kGetResponse;
+        response.dataLength = 1;
+        response.data[0] = 42;
+        if (request.data[0] != 1) {
+          if (++advances == 1) {
+            return;  // The advancing request itself did not reach the device.
+          }
+        } else {
+          ++replays;
+          response.data[0] = 7;  // Cached data from an earlier operation.
+          if (cache == Cache::kEmpty) {
+            response.parameter = rdm::pid::kStatusMessages;
+            response.commandClass = rdm::CommandClass::kGetResponse;
+            response.dataLength = 0;
+          } else if (cache == Cache::kOtherOperation) {
+            response.parameter = 0x8001;
+          }
+        }
+        transport.inject(response);
+      };
+      const uint8_t status = 2;
+      if (deferred) {
+        CHECK(controller.set(kDevice, 0x8000, 0, nullptr, 0,
+                              Completion::completed, &completion));
+      } else {
+        CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                              Completion::completed, &completion, &status, 1));
+      }
+      run(transport, controller, 4000);
+      CHECK(completion.calls == 1 && replays == 1);
+      CHECK(sets == (deferred ? 1 : 0));
+      if (deferred && cache != Cache::kSameOperation) {
+        CHECK(advances == 2);
+        CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+        CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+      } else if (cache == Cache::kEmpty) {
+        CHECK(advances == 1);
+        CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+        CHECK(completion.result.dataLength == 0);
+      } else {
+        CHECK(advances == 1);
+        CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+        CHECK(completion.result.queuedReplay);
+        CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 7);
+      }
+    }
+  }
+}
+
+void testQueuedRecoveryBounds() {
+  for (bool corrupt : {false, true}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    int advances = 0, replays = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      CHECK(request.parameter == rdm::pid::kQueuedMessage);
+      if (request.data[0] == 1) {
+        ++replays;
+      } else {
+        ++advances;
+      }
+      if (corrupt) {
+        transport.inject(reply(request));
+        transport.corruptReply();
+      }
+    };
+    const uint8_t status = 2;
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &status, 1));
+    run(transport, controller, 3000);
+    CHECK(advances == 1 && replays == 2 && completion.calls == 1);
+    CHECK(completion.result.status == (corrupt ?
+        rdm::Controller::Status::kInvalidResponse : rdm::Controller::Status::kTimeout));
+  }
+
+  for (bool cancel : {false, true}) {
+    FakeTransport transport;
+    transport.time = 0xfffff000;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    const uint8_t status = 2;
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &status, 1));
+    run(transport, controller, 90);  // First replay is in flight.
+    CHECK(transport.sent.size() == 2 && completion.calls == 0);
+    if (cancel) {
+      controller.cancel(&completion);
+    } else {
+      transport.advance(30000000);
+    }
+    run(transport, controller, 3000);
+    CHECK(completion.calls == 1 && transport.sent.size() == 2);
+    CHECK(completion.result.status == (cancel ?
+        rdm::Controller::Status::kCancelled : rdm::Controller::Status::kTimeout));
+  }
+
+  // Losing the first replay still permits one more cached read, never another
+  // advancing read. The second recovery response must be delivered once.
+  FakeTransport transport;
+  rdm::Controller controller(transport, kController);
+  Completion completion;
+  int requests = 0;
+  transport.onRequest = [&](const rdm::Message &request) {
+    CHECK(request.data[0] == (++requests == 1 ? 2 : 1));
+    if (requests == 3) {
+      auto response = reply(request);
+      response.parameter = 0x8000;
+      response.dataLength = 1;
+      response.data[0] = 42;
+      transport.inject(response);
+    }
+  };
+  const uint8_t status = 2;
+  CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                        Completion::completed, &completion, &status, 1));
+  run(transport, controller, 3000);
+  CHECK(completion.calls == 1 && requests == 3);
+  CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+  CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+
+  // A lost original SET has no ACK_TIMER to follow. It must not be retried or
+  // guessed from a cached queue response.
+  completion = Completion{};
+  requests = 0;
+  transport.onRequest = [&](const rdm::Message &request) {
+    CHECK(request.commandClass == rdm::CommandClass::kSet);
+    ++requests;
+  };
+  CHECK(controller.set(kDevice, 0x8000, 0, nullptr, 0,
+                        Completion::completed, &completion));
+  run(transport, controller);
+  CHECK(completion.calls == 1 && requests == 1);
+  CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+}
+
+void testQueuedRecoveryLimits() {
+  FakeTransport transport;
+  rdm::Controller controller(transport, kController);
+  Completion completion;
+  int advances = 0, replays = 0;
+  transport.onRequest = [&](const rdm::Message &request) {
+    if (request.parameter != rdm::pid::kQueuedMessage) {
+      transport.inject(timerReply(request));
+    } else if (request.data[0] != 1) {
+      ++advances;  // Every advancing read loses its reply.
+    } else {
+      ++replays;
+      auto response = reply(request);
+      response.parameter = 0x8001;  // Recovered entry belongs to another PID.
+      response.messageCount = 255;
+      transport.inject(response);
+    }
+  };
+  CHECK(controller.get(kDevice, 0x8000, 0,
+                        Completion::completed, &completion));
+  run(transport, controller, 10000);
+  CHECK(completion.calls == 1 && !controller.busy());
+  CHECK(advances == 32 && replays == 32 && transport.sent.size() == 65);
+  CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+  CHECK(!completion.result.queuedReplay && completion.result.dataLength == 0);
+}
+
+void testQueuedRecoveryResponder() {
+  FakeTransport transport;
+  rdm::Controller controller(transport, kController);
+  rdm::Responder responder(deviceInfo());
+  Completion completion;
+  int handlers = 0, advances = 0, replays = 0;
+  CHECK(responder.addHandler(0x8000, false, true,
+      [](const rdm::Message &, rdm::Message *response, void *context) {
+        ++*static_cast<int *>(context);
+        response->dataLength = 1;
+        response->data[0] = 42;
+      }, &handlers));
+  CHECK(responder.begin());
+  transport.onRequest = [&](const rdm::Message &request) {
+    uint8_t incoming[rdm::kMaxPacketSize], outgoing[rdm::kMaxPacketSize];
+    const size_t requestSize = rdm::encode(request, incoming, sizeof(incoming));
+    bool withBreak = true;
+    const size_t size = responder.process(incoming, requestSize, outgoing,
+                                          sizeof(outgoing), &withBreak);
+    CHECK(size > 0 && withBreak);
+    if (request.parameter == rdm::pid::kQueuedMessage) {
+      if (request.data[0] == 1) {
+        ++replays;
+      } else {
+        ++advances;
+        return;  // Real responder has cached the entry, but it is lost on wire.
+      }
+    }
+    rdm::Message response;
+    CHECK(rdm::decode(outgoing, size, &response));
+    transport.inject(response);
+  };
+  CHECK(controller.set(kDevice, 0x8000, 0, nullptr, 0,
+                        Completion::completed, &completion));
+  run(transport, controller, 3000, &responder);
+  CHECK(handlers == 1 && advances == 1 && replays == 1 && completion.calls == 1);
+  CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+  CHECK(completion.result.response.commandClass == rdm::CommandClass::kSetResponse);
+  CHECK(completion.result.queuedReplay);
+  CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+}
+
+void testQueuedRecoveryResponseTypes() {
+  for (auto type : {rdm::ResponseType::kNackReason, rdm::ResponseType::kAckOverflow}) {
+    for (bool deferred : {false, true}) {
+      FakeTransport transport;
+      rdm::Controller controller(transport, kController);
+      Completion completion;
+      int reads = 0;
+      transport.onRequest = [&](const rdm::Message &request) {
+        if (request.parameter != rdm::pid::kQueuedMessage) {
+          transport.inject(timerReply(request));
+          return;
+        }
+        if (++reads == 1) { return; }
+        CHECK(request.subDevice == 0 && request.data[0] == 1);
+        auto response = reply(request);
+        response.parameter = 0x8000;
+        response.portOrResponseType = static_cast<uint8_t>(type);
+        response.dataLength = 2;
+        rdm::write16(response.data, 9);
+        transport.inject(response);
+      };
+      const uint8_t status = 2;
+      CHECK(controller.get(kDevice, deferred ? 0x8000 : rdm::pid::kQueuedMessage,
+                            0, Completion::completed, &completion,
+                            deferred ? nullptr : &status, deferred ? 0 : 1));
+      run(transport, controller, 3000);
+      CHECK(completion.calls == 1 && reads == 2);
+      CHECK(completion.result.dataLength == 0);
+      CHECK(completion.result.response.parameter == 0x8000);
+      if (type == rdm::ResponseType::kNackReason) {
+        CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+        CHECK(completion.result.queuedReplay && completion.result.nackReason == 9);
+      } else {
+        CHECK(completion.result.status == rdm::Controller::Status::kInvalidResponse);
+        CHECK(!completion.result.queuedReplay);
+      }
+    }
+  }
+}
+
+void testExplicitQueuedOverflow() {
+  enum class Change { kNone, kPID, kSubdevice, kClass, kSource };
+  for (auto change : {Change::kNone, Change::kPID, Change::kSubdevice,
+                      Change::kClass, Change::kSource}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    int requests = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      auto response = reply(request);
+      response.parameter = 0x8000;
+      response.dataLength = 1;
+      response.data[0] = 42;
+      if (++requests == 1) {
+        response.portOrResponseType = 3;
+      } else {
+        if (change == Change::kPID) { response.parameter++; }
+        if (change == Change::kSubdevice) { response.subDevice++; }
+        if (change == Change::kClass) {
+          response.commandClass = rdm::CommandClass::kSetResponse;
+        }
+        if (change == Change::kSource) { response.source = kController; }
+      }
+      transport.inject(response);
+    };
+    const uint8_t status = 2;
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &status, 1));
+    run(transport, controller);
+    CHECK(completion.calls == 1);
+    CHECK(completion.result.status == rdm::Controller::Status::kInvalidResponse);
+    CHECK(completion.result.dataLength == 0 && requests == 1);
+    CHECK(completion.result.response.parameter == 0x8000);
+  }
+}
+
+void testDeferredOverflow() {
+  enum class Ending { kAck, kPID, kSubdevice, kClass, kSource, kTimer, kEmptyOverflow,
+                      kBufferFull, kCancel, kLimit };
+  for (auto ending : {Ending::kAck, Ending::kPID, Ending::kSubdevice,
+                      Ending::kClass, Ending::kSource, Ending::kTimer, Ending::kEmptyOverflow,
+                      Ending::kBufferFull, Ending::kCancel, Ending::kLimit}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    int requests = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (++requests == 1) {
+        transport.inject(timerReply(request));
+        return;
+      }
+      auto response = reply(request);
+      if (requests == 2) {
+        CHECK(request.parameter == rdm::pid::kQueuedMessage && request.subDevice == 0);
+        response.parameter = 0x8000;
+        response.subDevice = 37;
+      } else {
+        CHECK(request.parameter == 0x8000 && request.subDevice == 37);
+        CHECK(request.dataLength == 1 && request.data[0] == 9);
+      }
+      response.dataLength = 1;
+      response.data[0] = requests;
+      if (requests == 2 || ending == Ending::kBufferFull || ending == Ending::kLimit) {
+        response.portOrResponseType = 3;
+        if (ending == Ending::kBufferFull) { response.dataLength = 231; }
+      } else {
+        if (ending == Ending::kPID) { response.parameter++; }
+        if (ending == Ending::kSubdevice) { response.subDevice++; }
+        if (ending == Ending::kClass) {
+          response.commandClass = rdm::CommandClass::kSetResponse;
+        }
+        if (ending == Ending::kSource) { response.source = kController; }
+        if (ending == Ending::kTimer) { response = timerReply(request); }
+        if (ending == Ending::kEmptyOverflow) {
+          response.portOrResponseType = 3;
+          response.dataLength = 0;
+        }
+      }
+      transport.inject(response);
+    };
+    const uint8_t selector = 9;
+    CHECK(controller.get(kDevice, 0x8000, 37,
+                          Completion::completed, &completion, &selector, 1));
+    if (ending == Ending::kCancel) {
+      run(transport, controller, 110);  // First fragment received; next GET pending.
+      controller.cancel(&completion);
+    }
+    run(transport, controller, 10000);
+    CHECK(completion.calls == 1 && !controller.busy());
+    if (ending == Ending::kAck) {
+      CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+      CHECK(completion.result.dataLength == 2);
+      CHECK(completion.result.data[0] == 2 && completion.result.data[1] == 3);
+    } else if (ending == Ending::kBufferFull) {
+      CHECK(completion.result.status == rdm::Controller::Status::kBufferFull);
+    } else if (ending == Ending::kCancel) {
+      CHECK(completion.result.status == rdm::Controller::Status::kCancelled);
+    } else {
+      CHECK(completion.result.status == rdm::Controller::Status::kInvalidResponse);
+      CHECK(completion.result.dataLength == (ending == Ending::kLimit ? 64 : 1));
+    }
+  }
 }
 
 void testQueueAndCancellation() {
@@ -1186,6 +1631,14 @@ int main(int argc, char **argv) {
       {"queued-limits", testQueuedResponseLimits},
       {"queued-failures", testQueuedResponseFailures},
       {"queued-cancellation", testQueuedResponseCancellation},
+      {"queued-recovery", testQueuedRecovery},
+      {"queued-recovery-cache", testQueuedRecoveryCache},
+      {"queued-recovery-bounds", testQueuedRecoveryBounds},
+      {"queued-recovery-limits", testQueuedRecoveryLimits},
+      {"queued-recovery-responder", testQueuedRecoveryResponder},
+      {"queued-recovery-types", testQueuedRecoveryResponseTypes},
+      {"explicit-queued-overflow", testExplicitQueuedOverflow},
+      {"deferred-overflow", testDeferredOverflow},
       {"queue-cancellation", testQueueAndCancellation},
       {"dmx-scheduling", testDMXScheduling},
       {"discovery", testDiscovery},

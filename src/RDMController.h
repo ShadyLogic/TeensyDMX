@@ -31,6 +31,10 @@ class Controller final {
     kBufferFull,
     kTransportError,
     kCollision,
+    // A recovered queue snapshot is available, but may predate the lost read.
+    // Inspect response.portOrResponseType for ACK/NACK and verify device state
+    // before treating this as confirmation of an operation.
+    kUncertainResponse,
   };
   struct Result {
     Status status = Status::kSuccess;
@@ -39,6 +43,9 @@ class Controller final {
     uint16_t nackReason = 0;
     size_t dataLength = 0;
     uint8_t data[kMaxResponseData]{};
+    // One or more accepted replies came from automatic GET_LAST_MESSAGE
+    // recovery. The protocol cannot prove that the advancing read arrived.
+    bool queuedReplay = false;
   };
   using Callback = void (*)(const Result &, void *);
 
@@ -49,6 +56,9 @@ class Controller final {
   // Call frequently from loop(). Completion callbacks run only from poll()
   // or cancel(), never from interrupts. The Result is valid during callback.
   void poll();
+  // Queue reads recover with GET_LAST_MESSAGE and may return an uncertain
+  // snapshot. Explicit QUEUED_MESSAGE overflow is unsupported; use the
+  // original PID's GET request when retrieving multi-packet data.
   bool get(UID destination, uint16_t parameter, uint16_t subDevice,
            Callback callback, void *context = nullptr,
            const uint8_t *data = nullptr, size_t size = 0);
@@ -83,6 +93,7 @@ class Controller final {
   void finish(Status status);
   void response(const Message &message);
   void requestQueuedMessage(uint32_t delay);
+  bool recoverQueuedMessage();
   void sendRequest();
   bool discoveryBranch() const;
   static bool reached(uint32_t now, uint32_t deadline) {
@@ -101,6 +112,9 @@ class Controller final {
   uint8_t transaction_ = 0;
   uint8_t retries_ = 0;
   uint8_t continuations_ = 0;
+  uint8_t queuedRetries_ = 0;
+  bool recoveringQueue_ = false;
+  bool overflow_ = false;
   bool invalid_ = false;
   bool cancelling_ = false;
   bool polling_ = false;

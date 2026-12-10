@@ -16,6 +16,7 @@ constexpr uint32_t kPacketSpacing = 3000;
 constexpr uint32_t kQueuedMessagePollInterval = 100000;
 constexpr uint32_t kTransactionTimeout = 30000000;
 constexpr uint8_t kMaxContinuations = 64;
+constexpr uint8_t kMaxQueuedRetries = 2;
 
 bool isQueuedMessageRequest(const Message &message) {
   return message.commandClass == CommandClass::kGet &&
@@ -128,7 +129,11 @@ void Controller::finish(Status status) {
   const bool reserveDiscoveryWindow = discoveryBranch() &&
       (state_ == State::kTransmitting || state_ == State::kWaiting) &&
       !transport_.transmitting();
-  result_.status = status;
+  // A replay is useful data, but is not proof that the lost advancing request
+  // reached the responder. Never turn an old cached ACK into fresh success.
+  result_.status = result_.queuedReplay &&
+      (status == Status::kSuccess || status == Status::kNack) ?
+      Status::kUncertainResponse : status;
   Callback callback = active_.callback;
   void *context = active_.context;
   state_ = State::kIdle;
@@ -165,8 +170,31 @@ void Controller::requestQueuedMessage(uint32_t delay) {
   wireRequest_.subDevice = 0;
   wireRequest_.dataLength = 1;
   wireRequest_.data[0] = static_cast<uint8_t>(StatusType::kAdvisory);
+  queuedRetries_ = 0;
+  recoveringQueue_ = false;
   due_ = transport_.now() + delay;
   state_ = State::kDelay;
+}
+
+bool Controller::recoverQueuedMessage() {
+  if (!isQueuedMessageRequest(wireRequest_) || wireRequest_.subDevice != 0 ||
+      wireRequest_.dataLength != 1 || wireRequest_.data[0] < 1 ||
+      wireRequest_.data[0] > 4 || queuedRetries_ == kMaxQueuedRetries) {
+    return false;
+  }
+  if (++continuations_ > kMaxContinuations ||
+      transport_.now() - started_ + kPacketSpacing > kTransactionTimeout) {
+    finish(Status::kTimeout);
+    return true;
+  }
+  ++queuedRetries_;
+  recoveringQueue_ = true;
+  // An advancing queue read is destructive. Repeating it could skip the very
+  // entry we are trying to recover. Retries only request the cached reply.
+  wireRequest_.data[0] = static_cast<uint8_t>(StatusType::kGetLastMessage);
+  due_ = transport_.now() + kPacketSpacing;
+  state_ = State::kDelay;
+  return true;
 }
 
 void Controller::response(const Message &message) {
@@ -182,7 +210,7 @@ void Controller::response(const Message &message) {
       (type == ResponseType::kAckOverflow &&
        (message.commandClass != CommandClass::kGetResponse ||
         message.dataLength == 0))) {
-    finish(Status::kInvalidResponse);
+    invalid_ = true;
     return;
   }
   const bool queuedReply = isQueuedMessageRequest(wireRequest_);
@@ -190,7 +218,19 @@ void Controller::response(const Message &message) {
       message.parameter == pid::kQueuedMessage;
   if (queueControl && (message.subDevice != 0 ||
                       message.commandClass != CommandClass::kGetResponse)) {
-    finish(Status::kInvalidResponse);
+    invalid_ = true;
+    return;
+  }
+  if (queuedReply && recoveringQueue_ && type == ResponseType::kAck &&
+      message.parameter == pid::kStatusMessages && message.dataLength == 0) {
+    // A responder without a cached reply may return empty status. It provides
+    // no recovered entry to an explicit queue read. Deferred work can still
+    // become available, so resume bounded advancing reads in that case.
+    if (isQueuedMessageRequest(active_.message)) {
+      finish(Status::kTimeout);
+    } else {
+      requestQueuedMessage(kQueuedMessagePollInterval);
+    }
     return;
   }
   if (queuedReply && !isQueuedMessageRequest(active_.message) &&
@@ -210,6 +250,19 @@ void Controller::response(const Message &message) {
     return;
   }
   result_.response = message;
+  if ((type == ResponseType::kAckOverflow &&
+       (isQueuedMessageRequest(active_.message) || recoveringQueue_)) ||
+      (overflow_ && type == ResponseType::kAckTimer)) {
+    // An explicit queue read lacks the original PID's request parameters, so
+    // it cannot safely continue that overflow transfer. A recovered fragment
+    // may also belong to an older transfer. Nor may ACK_TIMER switch an
+    // existing transfer to QUEUED_MESSAGE midway through its data.
+    finish(Status::kInvalidResponse);
+    return;
+  }
+  if (type != ResponseType::kAckTimer) {
+    result_.queuedReplay |= recoveringQueue_;
+  }
   if (type == ResponseType::kNackReason) {
     result_.nackReason = read16(message.data);
     finish(Status::kNack);
@@ -238,7 +291,9 @@ void Controller::response(const Message &message) {
       finish(Status::kInvalidResponse);
       return;
     }
+    overflow_ = true;
     wireRequest_ = active_.message;
+    recoveringQueue_ = false;
     due_ = transport_.now() + kPacketSpacing;
     state_ = State::kDelay;
     return;
@@ -336,6 +391,10 @@ void Controller::poll() {
     }
     if (broadcast) {
       finish(Status::kBroadcast);
+    } else if (isQueuedMessageRequest(wireRequest_)) {
+      if (!recoverQueuedMessage()) {
+        finish(invalid_ ? Status::kInvalidResponse : Status::kTimeout);
+      }
     } else if (!invalid_ && active_.message.commandClass == CommandClass::kGet &&
                continuations_ == 0 && retries_++ < 2) {
       due_ = time + kPacketSpacing;
@@ -372,6 +431,9 @@ void Controller::poll() {
     result_ = Result{};
     retries_ = 0;
     continuations_ = 0;
+    queuedRetries_ = 0;
+    recoveringQueue_ = false;
+    overflow_ = false;
     started_ = time;
     state_ = State::kSend;
   }

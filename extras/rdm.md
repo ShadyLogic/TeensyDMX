@@ -84,9 +84,9 @@ context. Cancellation lets a packet already on the wire finish and reserves the
 remaining response window before another packet can start.
 
 Responses are checked for checksum, lengths, addresses, transaction number,
-command class, subdevice, PID, and response type. GET timeouts permit two retries
-before failing. SET requests are never automatically retried because a lost
-acknowledgment does not establish whether the operation took effect. Broadcast
+command class, subdevice, PID, and response type. Ordinary GET timeouts permit
+two retries before failing. SET requests are never automatically retried because
+a lost acknowledgment does not establish whether the operation took effect. Broadcast
 SET requests, including manufacturer broadcasts and all-subdevice SETs, finish
 without expecting a reply. Broadcast GETs are rejected.
 
@@ -106,13 +106,50 @@ reads when no further entries are advertised, or at least 3ms when entries
 remain. An explicit application `GET:QUEUED_MESSAGE` returns the received entry
 directly, including replies for other subdevices.
 
-`ACK_OVERFLOW` accumulates GET response fragments. NACK reasons are returned
-separately. Aggregation is bounded by the response buffer, follow-ups are
-limited to 64 across timers, queue reads, and overflow fragments, and one
-logical transaction is limited to 30 seconds. Exhausting queue polling or the
-transaction time budget returns `kTimeout`.
-Malformed responses still fail validation; a valid NACK for the operation or
-the queue read returns `kNack`. Cancellation stops pending queue reads without
+If a queue reply is lost, corrupt, or malformed, the controller makes up to two
+recovery reads using `STATUS_GET_LAST_MESSAGE`, with root addressing and new
+transaction numbers. It never retries an advancing queue read as an ordinary
+GET. Each new advancing read has its own recovery allowance, shared with the
+transaction's total continuation and time limits. Recovery never resends the
+original deferred SET. Ordinary non-queue GET retry behavior is unchanged.
+
+E1.20's replay response cannot establish whether the preceding advancing
+request reached the device. A valid cached reply might therefore belong to an
+older operation, even when its PID, command class and subdevice match. Accepted
+replay data sets `Result::queuedReplay`. A completion that would otherwise be
+`kSuccess` or `kNack` instead reports `kUncertainResponse`; the decoded response,
+aggregated data and NACK reason remain available. Read back device state or
+apply application-specific verification before treating it as confirmation.
+An intentional application `STATUS_GET_LAST_MESSAGE` read is a snapshot request
+and does not set this flag unless automatic recovery was needed.
+
+An empty status reply during recovery provides no cached entry: an explicit
+queue read ends with `kTimeout`, while a deferred operation resumes bounded
+advancing reads after 100ms. Unrelated replay entries are discarded and polling
+continues without marking the active result as replayed. A cached matching
+reply is returned as uncertain rather than repeatedly advancing the queue in
+search of a supposedly fresher copy. Repeated recovery failures return
+`kTimeout` for silence or `kInvalidResponse` for invalid replies.
+
+`ACK_OVERFLOW` accumulates ordinary and deferred GET response fragments.
+Continuation requests preserve the original PID, subdevice and parameter data;
+wire correlation checks each fragment's identity before appending it. An
+`ACK_TIMER` during an existing overflow sequence is rejected because switching
+PIDs could restart the transfer. Explicit `GET:QUEUED_MESSAGE` overflow replies
+are unsupported: the controller lacks the original PID's request parameters.
+Recovered queued overflow fragments are also unsupported because they may
+belong to an older transfer. Both cases return `kInvalidResponse` before adding
+fragment data or fetching another queue entry. Use the original GET API to
+retrieve multi-packet data. These continuation rules follow
+[E1.20 section 6.3.2](https://tsp.esta.org/tsp/documents/docs/E1-20RDM_2006.pdf#page=36);
+the replay selector is described in sections 10.3.1 and 10.3.2.
+
+NACK reasons are returned separately. Aggregation is bounded by the response
+buffer, follow-ups are limited to 64 across timers, queue reads, and overflow
+fragments, and one logical transaction is limited to 30 seconds. Exhausting queue
+polling or the transaction time budget returns `kTimeout`.
+Malformed responses still fail validation; a fresh valid NACK for the operation
+or the queue read returns `kNack`. Cancellation stops pending queue reads without
 reissuing the original GET or SET.
 
 The controller accepts response starts within 2.8ms of the request end, with
