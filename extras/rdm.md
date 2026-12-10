@@ -90,13 +90,30 @@ acknowledgment does not establish whether the operation took effect. Broadcast
 SET requests, including manufacturer broadcasts and all-subdevice SETs, finish
 without expecting a reply. Broadcast GETs are rejected.
 
-`ACK_TIMER` schedules a subsequent `QUEUED_MESSAGE` GET with `STATUS_ADVISORY`;
-`ACK_OVERFLOW` accumulates
-GET response fragments. NACK reasons are returned separately. Aggregation is
-bounded by the response buffer, follow-ups are limited to 64, and one logical
-transaction is limited to 30 seconds. Exceeding a limit produces an explicit
-failure instead of allocating more memory or polling indefinitely. A request
-whose timer exceeds that transaction budget fails with `kTimeout`.
+`ACK_TIMER` schedules a subsequent `QUEUED_MESSAGE` GET with `STATUS_ADVISORY`,
+addressed to the root device even for a deferred subdevice operation. Queued
+replies retain wire address and transaction checks, but may carry a different
+PID, response command class, or subdevice. Only an entry matching all three
+fields of the original operation completes it. Valid unrelated entries are
+consumed and discarded; their data and NACK reasons do not enter the result.
+The controller then fetches the next entry with a new transaction number.
+
+As specified in [E1.20 section 10.3.1](https://tsp.esta.org/tsp/documents/docs/E1-20RDM_2006.pdf#page=56),
+an empty queue returns `STATUS_MESSAGES`, possibly with no parameter data.
+A status reply does not complete a different
+deferred operation. The controller continues polling, waiting 100ms between
+reads when no further entries are advertised, or at least 3ms when entries
+remain. An explicit application `GET:QUEUED_MESSAGE` returns the received entry
+directly, including replies for other subdevices.
+
+`ACK_OVERFLOW` accumulates GET response fragments. NACK reasons are returned
+separately. Aggregation is bounded by the response buffer, follow-ups are
+limited to 64 across timers, queue reads, and overflow fragments, and one
+logical transaction is limited to 30 seconds. Exhausting queue polling or the
+transaction time budget returns `kTimeout`.
+Malformed responses still fail validation; a valid NACK for the operation or
+the queue read returns `kNack`. Cancellation stops pending queue reads without
+reissuing the original GET or SET.
 
 The controller accepts response starts within 2.8ms of the request end, with
 100us additional detection allowance before declaring silence. Normal packet

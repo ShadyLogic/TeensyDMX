@@ -13,8 +13,21 @@ constexpr uint32_t kBroadcastWait = 2800;
 constexpr uint32_t kResponseStartTimeout = 2800;
 constexpr uint32_t kReceiveDetectionAllowance = 100;
 constexpr uint32_t kPacketSpacing = 3000;
+constexpr uint32_t kQueuedMessagePollInterval = 100000;
 constexpr uint32_t kTransactionTimeout = 30000000;
 constexpr uint8_t kMaxContinuations = 64;
+
+bool isQueuedMessageRequest(const Message &message) {
+  return message.commandClass == CommandClass::kGet &&
+         message.parameter == pid::kQueuedMessage;
+}
+
+bool matchesOperation(const Message &request, const Message &response) {
+  return response.parameter == request.parameter &&
+         response.subDevice == request.subDevice &&
+         static_cast<uint8_t>(response.commandClass) ==
+             static_cast<uint8_t>(request.commandClass) + 1;
+}
 }  // namespace
 
 bool Controller::get(UID destination, uint16_t parameter, uint16_t subDevice,
@@ -139,49 +152,77 @@ void Controller::finish(Status status) {
   }
 }
 
+void Controller::requestQueuedMessage(uint32_t delay) {
+  delay = std::max(delay, kPacketSpacing);
+  if (++continuations_ > kMaxContinuations || delay > kTransactionTimeout ||
+      transport_.now() - started_ + delay > kTransactionTimeout) {
+    finish(Status::kTimeout);
+    return;
+  }
+  wireRequest_ = active_.message;
+  wireRequest_.commandClass = CommandClass::kGet;
+  wireRequest_.parameter = pid::kQueuedMessage;
+  wireRequest_.subDevice = 0;
+  wireRequest_.dataLength = 1;
+  wireRequest_.data[0] = static_cast<uint8_t>(StatusType::kAdvisory);
+  due_ = transport_.now() + delay;
+  state_ = State::kDelay;
+}
+
 void Controller::response(const Message &message) {
   if (!matchesResponse(wireRequest_, message)) {
     invalid_ = true;
     return;
   }
-  if (wireRequest_.parameter == pid::kQueuedMessage &&
-      active_.message.parameter != pid::kQueuedMessage &&
-      message.parameter != pid::kQueuedMessage &&
-      (message.parameter != active_.message.parameter ||
-       message.commandClass != static_cast<CommandClass>(
-           static_cast<uint8_t>(active_.message.commandClass) + 1))) {
-    invalid_ = true;
+  const ResponseType type = static_cast<ResponseType>(message.portOrResponseType);
+  // Validate control payloads before deciding whether a queue entry belongs to
+  // this operation. A malformed unrelated entry is still a protocol error.
+  if (((type == ResponseType::kAckTimer || type == ResponseType::kNackReason) &&
+       message.dataLength != 2) ||
+      (type == ResponseType::kAckOverflow &&
+       (message.commandClass != CommandClass::kGetResponse ||
+        message.dataLength == 0))) {
+    finish(Status::kInvalidResponse);
+    return;
+  }
+  const bool queuedReply = isQueuedMessageRequest(wireRequest_);
+  const bool queueControl = queuedReply &&
+      message.parameter == pid::kQueuedMessage;
+  if (queueControl && (message.subDevice != 0 ||
+                      message.commandClass != CommandClass::kGetResponse)) {
+    finish(Status::kInvalidResponse);
+    return;
+  }
+  if (queuedReply && !isQueuedMessageRequest(active_.message) &&
+      !queueControl && !matchesOperation(active_.message, message)) {
+    // A queue read consumes exactly one reply, which may describe another
+    // operation or report status (including an empty queue). Fetch another
+    // entry instead of expecting a second reply to this wire transaction.
+    // With no advertised entries, wait briefly for the deferred work to finish.
+    requestQueuedMessage(message.messageCount == 0 ?
+                         kQueuedMessagePollInterval : kPacketSpacing);
+    return;
+  }
+  // An ACK of QUEUED_MESSAGE itself cannot complete a different operation.
+  if (queueControl && !isQueuedMessageRequest(active_.message) &&
+      type != ResponseType::kAckTimer && type != ResponseType::kNackReason) {
+    finish(Status::kInvalidResponse);
     return;
   }
   result_.response = message;
-  const ResponseType type = static_cast<ResponseType>(message.portOrResponseType);
   if (type == ResponseType::kNackReason) {
-    if (message.dataLength != 2) {
-      finish(Status::kInvalidResponse);
-      return;
-    }
     result_.nackReason = read16(message.data);
     finish(Status::kNack);
     return;
   }
   if (type == ResponseType::kAckTimer) {
-    if (message.dataLength != 2 || ++continuations_ > kMaxContinuations) {
-      finish(Status::kInvalidResponse);
-      return;
-    }
-    const uint32_t delay = uint32_t{read16(message.data)} * 100000;
-    if (delay > kTransactionTimeout ||
-        transport_.now() - started_ + delay > kTransactionTimeout) {
+    const uint16_t tenths = read16(message.data);
+    // Check before conversion to microseconds, which can overflow uint32_t.
+    if (tenths > kTransactionTimeout / 100000) {
       finish(Status::kTimeout);
       return;
     }
-    due_ = transport_.now() + std::max(delay, kPacketSpacing);
-    wireRequest_ = active_.message;
-    wireRequest_.commandClass = CommandClass::kGet;
-    wireRequest_.parameter = pid::kQueuedMessage;
-    wireRequest_.dataLength = 1;
-    wireRequest_.data[0] = static_cast<uint8_t>(StatusType::kAdvisory);
-    state_ = State::kDelay;
+    requestQueuedMessage(uint32_t{tenths} * 100000);
     return;
   }
   if (result_.dataLength + message.dataLength > sizeof(result_.data)) {

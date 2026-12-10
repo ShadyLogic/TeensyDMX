@@ -39,6 +39,13 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Fetch deferred RDM subdevice replies through the root device's message queue
+  and match the original PID, response command class, and subdevice separately
+  from wire correlation. See [#2](https://github.com/ShadyLogic/TeensyDMX/issues/2).
+* Continue polling after unrelated queued replies or status messages without
+  completing or contaminating the deferred operation. Queue reads share the
+  continuation and time limits, with a 100ms wait when no entries are advertised.
+  See [#3](https://github.com/ShadyLogic/TeensyDMX/issues/3).
 * Recover the RDM port when its UART transmit-complete interrupt is lost.
   The watchdog aborts TX, releases the bus, restores RX, and reports an unhealthy
   transport. Stale completions are ignored until an explicit restart. See

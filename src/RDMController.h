@@ -82,6 +82,7 @@ class Controller final {
                Callback callback, void *context);
   void finish(Status status);
   void response(const Message &message);
+  void requestQueuedMessage(uint32_t delay);
   void sendRequest();
   bool discoveryBranch() const;
   static bool reached(uint32_t now, uint32_t deadline) {

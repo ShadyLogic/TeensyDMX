@@ -125,6 +125,8 @@ struct Message {
 // Returns zero on invalid input or insufficient output capacity.
 size_t encode(const Message &message, uint8_t *out, size_t capacity);
 bool decode(const uint8_t *data, size_t size, Message *message);
+// QUEUED_MESSAGE may return a different PID, response class and subdevice.
+// Callers waiting for a deferred operation must also check that identity.
 bool matchesResponse(const Message &request, const Message &response);
 size_t encodeDiscovery(UID uid, uint8_t *out, size_t capacity);
 bool decodeDiscovery(const uint8_t *data, size_t size, UID *uid);

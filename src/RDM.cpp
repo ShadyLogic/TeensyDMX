@@ -88,18 +88,26 @@ bool decode(const uint8_t *data, size_t size, Message *m) {
 }
 
 bool matchesResponse(const Message &request, const Message &response) {
-  return response.source == request.destination &&
-         response.destination == request.source &&
-         response.transaction == request.transaction &&
-         response.subDevice == request.subDevice &&
-         (static_cast<uint8_t>(response.commandClass) ==
-              static_cast<uint8_t>(request.commandClass) + 1 ||
-          (request.parameter == pid::kQueuedMessage &&
-           response.commandClass == CommandClass::kSetResponse)) &&
-         (response.parameter == request.parameter ||
-          request.parameter == pid::kQueuedMessage) &&
-         response.portOrResponseType <=
-             static_cast<uint8_t>(ResponseType::kAckOverflow);
+  if (response.source != request.destination ||
+      response.destination != request.source ||
+      response.transaction != request.transaction ||
+      response.portOrResponseType >
+          static_cast<uint8_t>(ResponseType::kAckOverflow)) {
+    return false;
+  }
+  if (request.commandClass == CommandClass::kGet &&
+      request.parameter == pid::kQueuedMessage) {
+    // The queue belongs to the root, but its entries describe GET or SET
+    // operations on any subdevice. This matches the wire exchange only; the
+    // controller separately matches an entry to the deferred operation.
+    return response.subDevice <= 0x0200 &&
+           (response.commandClass == CommandClass::kGetResponse ||
+            response.commandClass == CommandClass::kSetResponse);
+  }
+  return response.subDevice == request.subDevice &&
+         response.parameter == request.parameter &&
+         static_cast<uint8_t>(response.commandClass) ==
+             static_cast<uint8_t>(request.commandClass) + 1;
 }
 
 size_t encodeDiscovery(UID uid, uint8_t *out, size_t capacity) {

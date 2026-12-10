@@ -49,6 +49,15 @@ rdm::Message reply(const rdm::Message &request) {
   return response;
 }
 
+rdm::Message timerReply(const rdm::Message &request, uint16_t delay = 0) {
+  auto response = reply(request);
+  response.portOrResponseType =
+      static_cast<uint8_t>(rdm::ResponseType::kAckTimer);
+  response.dataLength = 2;
+  rdm::write16(response.data, delay);
+  return response;
+}
+
 class FakeTransport final : public rdm::Transport {
  public:
   uint32_t time = 0;
@@ -388,6 +397,320 @@ void testDeferredResponder() {
   run(transport, controller, 1000, &responder);
   CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
   CHECK(completion.result.response.parameter == rdm::pid::kStatusMessages);
+}
+
+void testQueuedResponseMatching() {
+  rdm::Message request;
+  request.source = kController;
+  request.destination = kDevice;
+  request.parameter = rdm::pid::kQueuedMessage;
+  request.transaction = 23;
+  auto response = reply(request);
+  response.parameter = 0x8000;
+  response.subDevice = 512;
+  CHECK(rdm::matchesResponse(request, response));
+  response.commandClass = rdm::CommandClass::kSetResponse;
+  CHECK(rdm::matchesResponse(request, response));
+  response.subDevice = 513;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.subDevice = 0xffff;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.subDevice = 7;
+  response.transaction++;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.transaction = request.transaction;
+  response.source = kController;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.source = kDevice;
+  response.destination = kDevice;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.destination = kController;
+  response.commandClass = rdm::CommandClass::kDiscoveryResponse;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.commandClass = rdm::CommandClass::kGetResponse;
+  response.portOrResponseType = 4;
+  CHECK(!rdm::matchesResponse(request, response));
+
+  // The queued-message exception applies only to GET:QUEUED_MESSAGE.
+  request.commandClass = rdm::CommandClass::kSet;
+  response = reply(request);
+  response.parameter = 0x8000;
+  CHECK(!rdm::matchesResponse(request, response));
+  request.commandClass = rdm::CommandClass::kGet;
+  request.parameter = 0x8000;
+  response = reply(request);
+  response.subDevice = 7;
+  CHECK(!rdm::matchesResponse(request, response));
+  response.subDevice = 0;
+  CHECK(rdm::matchesResponse(request, response));
+}
+
+void testDeferredSubdevices() {
+  for (auto command : {rdm::CommandClass::kGet, rdm::CommandClass::kSet}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    int queuedRequests = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        CHECK(request.subDevice == 37 && request.commandClass == command);
+        transport.inject(timerReply(request));
+        return;
+      }
+      CHECK(request.commandClass == rdm::CommandClass::kGet);
+      CHECK(request.subDevice == 0);
+      CHECK(request.dataLength == 1 && request.data[0] == 2);
+      CHECK(completion.calls == 0);
+      auto response = reply(request);
+      response.parameter = 0x8000;
+      response.commandClass = static_cast<rdm::CommandClass>(
+          static_cast<uint8_t>(command) + 1);
+      // A reply for a different subdevice must not complete this request.
+      response.subDevice = ++queuedRequests == 1 ? 38 : 37;
+      response.messageCount = queuedRequests == 1 ? 1 : 0;
+      response.dataLength = 1;
+      response.data[0] = queuedRequests == 1 ? 0xee : 42;
+      transport.inject(response);
+    };
+    if (command == rdm::CommandClass::kGet) {
+      CHECK(controller.get(kDevice, 0x8000, 37,
+                            Completion::completed, &completion));
+    } else {
+      CHECK(controller.set(kDevice, 0x8000, 37, nullptr, 0,
+                            Completion::completed, &completion));
+    }
+    run(transport, controller, 2000);
+    CHECK(queuedRequests == 2 && completion.calls == 1);
+    CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+    CHECK(completion.result.response.subDevice == 37);
+    CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+  }
+}
+
+void testUnrelatedQueuedResponses() {
+  enum class Entry { kGet, kSet, kStatus, kEmptyStatus, kNack, kTimer, kOverflow };
+  for (auto entry : {Entry::kGet, Entry::kSet, Entry::kStatus,
+                     Entry::kEmptyStatus, Entry::kNack, Entry::kTimer,
+                     Entry::kOverflow}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    int queuedRequests = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        transport.inject(timerReply(request));
+        return;
+      }
+      CHECK(request.subDevice == 0 && completion.calls == 0);
+      CHECK(request.transaction == queuedRequests + 1);
+      auto response = reply(request);
+      response.parameter = 0x8000;
+      response.dataLength = 1;
+      response.data[0] = 42;
+      if (++queuedRequests == 1) {
+        response.messageCount = 1;
+        response.parameter = 0x8001;
+        response.data[0] = 0xee;
+        switch (entry) {
+          case Entry::kGet:
+            break;
+          case Entry::kSet:
+            response.parameter = 0x8000;
+            response.commandClass = rdm::CommandClass::kSetResponse;
+            break;
+          case Entry::kStatus:
+          case Entry::kEmptyStatus:
+            response.parameter = rdm::pid::kStatusMessages;
+            response.dataLength = entry == Entry::kStatus ? 9 : 0;
+            response.messageCount = 0;
+            break;
+          case Entry::kNack:
+          case Entry::kTimer:
+          case Entry::kOverflow:
+            response.portOrResponseType = static_cast<uint8_t>(
+                entry == Entry::kNack ? rdm::ResponseType::kNackReason :
+                (entry == Entry::kTimer ? rdm::ResponseType::kAckTimer :
+                                         rdm::ResponseType::kAckOverflow));
+            response.dataLength = 2;
+            rdm::write16(response.data, 1);
+            break;
+        }
+      }
+      transport.inject(response);
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0,
+                          Completion::completed, &completion));
+    run(transport, controller, 4000);
+    CHECK(queuedRequests == 2 && transport.sent.size() == 3);
+    const bool status = entry == Entry::kStatus || entry == Entry::kEmptyStatus;
+    CHECK(transport.sentAt[2] - transport.sentAt[1] >= (status ? 100000 : 3000));
+    CHECK(completion.calls == 1);
+    CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+    CHECK(completion.result.response.parameter == 0x8000);
+    CHECK(completion.result.response.commandClass == rdm::CommandClass::kGetResponse);
+    CHECK(completion.result.nackReason == 0);
+    CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+  }
+
+  // An explicit queue read returns the queued reply, including its subdevice.
+  FakeTransport transport;
+  rdm::Controller controller(transport, kController);
+  Completion completion;
+  transport.onRequest = [&](const rdm::Message &request) {
+    auto response = reply(request);
+    response.parameter = 0x8001;
+    response.commandClass = rdm::CommandClass::kSetResponse;
+    response.subDevice = 512;
+    transport.inject(response);
+  };
+  const uint8_t status = 2;
+  CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                        Completion::completed, &completion, &status, 1));
+  run(transport, controller);
+  CHECK(completion.calls == 1);
+  CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+  CHECK(completion.result.response.subDevice == 512);
+}
+
+void testQueuedResponseLimits() {
+  for (bool empty : {false, true}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        transport.inject(timerReply(request));
+      } else {
+        auto response = reply(request);
+        response.parameter = empty ? rdm::pid::kStatusMessages : 0x8001;
+        response.messageCount = empty ? 0 : 255;
+        transport.inject(response);
+      }
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0,
+                          Completion::completed, &completion));
+    run(transport, controller, 100000);
+    CHECK(completion.calls == 1 && !controller.busy());
+    CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+    CHECK(completion.result.dataLength == 0);
+    CHECK(transport.sent.size() == 65);  // Original request plus 64 queue reads.
+  }
+
+  // Repeated timer estimates must share the original 30-second deadline,
+  // including across micros() rollover, rather than restarting it each poll.
+  FakeTransport transport;
+  transport.time = 0xfff00000;
+  rdm::Controller controller(transport, kController);
+  Completion completion;
+  const uint32_t started = transport.time;
+  transport.onRequest = [&](const rdm::Message &request) {
+    transport.inject(timerReply(request, 100));
+  };
+  CHECK(controller.get(kDevice, 0x8000, 0,
+                        Completion::completed, &completion));
+  for (size_t i = 0; i < 310000 && controller.busy(); ++i) {
+    run(transport, controller, 1);
+  }
+  CHECK(completion.calls == 1 && !controller.busy());
+  CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+  CHECK(transport.time - started <= 30000000);
+  CHECK(transport.sent.size() == 3);
+
+  // A long estimate must be rejected before converting tenths to uint32_t
+  // microseconds; 42950 tenths would otherwise wrap to only 32704us.
+  completion = Completion{};
+  transport.sent.clear();
+  transport.onRequest = [&](const rdm::Message &request) {
+    transport.inject(timerReply(request, 42950));
+  };
+  CHECK(controller.get(kDevice, 0x8000, 0,
+                        Completion::completed, &completion));
+  run(transport, controller);
+  CHECK(completion.calls == 1 && transport.sent.size() == 1);
+  CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+}
+
+void testQueuedResponseFailures() {
+  // Silence, bad correlation and malformed control payloads are failures,
+  // whereas a valid NACK of the deferred operation is returned to the caller.
+  enum class Failure {
+    kSilence, kTransaction, kSource, kBadTimer, kBadNack, kNack, kQueueNack
+  };
+  for (auto failure : {Failure::kSilence, Failure::kTransaction, Failure::kSource,
+                       Failure::kBadTimer, Failure::kBadNack, Failure::kNack,
+                       Failure::kQueueNack}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        transport.inject(timerReply(request));
+        return;
+      }
+      if (failure == Failure::kSilence) {
+        return;
+      }
+      auto response = reply(request);
+      response.parameter = 0x8000;
+      if (failure == Failure::kTransaction) {
+        response.transaction++;
+      } else if (failure == Failure::kSource) {
+        response.source = kController;
+      } else if (failure == Failure::kBadTimer || failure == Failure::kBadNack) {
+        response.parameter = 0x8001;  // Malformed unrelated messages still fail.
+        response.portOrResponseType = static_cast<uint8_t>(
+            failure == Failure::kBadTimer ? rdm::ResponseType::kAckTimer :
+                                           rdm::ResponseType::kNackReason);
+        response.dataLength = 1;
+      } else {
+        response.portOrResponseType = 2;
+        response.dataLength = 2;
+        rdm::write16(response.data, 9);
+        if (failure == Failure::kQueueNack) {
+          response.parameter = rdm::pid::kQueuedMessage;  // Queue read rejected.
+        }
+      }
+      transport.inject(response);
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0,
+                          Completion::completed, &completion));
+    run(transport, controller, 2000);
+    CHECK(completion.calls == 1 && transport.sent.size() == 2);
+    const bool nack = failure == Failure::kNack || failure == Failure::kQueueNack;
+    const auto expected = failure == Failure::kSilence ?
+        rdm::Controller::Status::kTimeout : (nack ?
+        rdm::Controller::Status::kNack : rdm::Controller::Status::kInvalidResponse);
+    CHECK(completion.result.status == expected);
+    if (nack) {
+      CHECK(completion.result.nackReason == 9);
+    }
+  }
+}
+
+void testQueuedResponseCancellation() {
+  FakeTransport transport;
+  rdm::Controller controller(transport, kController);
+  Completion completion;
+  int queuedRequests = 0;
+  transport.onRequest = [&](const rdm::Message &request) {
+    if (request.parameter != rdm::pid::kQueuedMessage) {
+      transport.inject(timerReply(request));
+    } else {
+      ++queuedRequests;
+      auto response = reply(request);
+      response.parameter = rdm::pid::kStatusMessages;
+      transport.inject(response);
+    }
+  };
+  CHECK(controller.get(kDevice, 0x8000, 0,
+                        Completion::completed, &completion));
+  run(transport, controller, 200);  // Empty status received; next poll pending.
+  CHECK(queuedRequests == 1 && completion.calls == 0 && controller.busy());
+  controller.cancel(&completion);
+  run(transport, controller, 3000);
+  CHECK(completion.calls == 1 && !controller.busy());
+  CHECK(completion.result.status == rdm::Controller::Status::kCancelled);
+  CHECK(queuedRequests == 1 && completion.result.dataLength == 0);
 }
 
 void testQueueAndCancellation() {
@@ -857,6 +1180,12 @@ int main(int argc, char **argv) {
       {"validation-wrap", testValidationAndWrap},
       {"overflow", testOverflow},
       {"deferred-responder", testDeferredResponder},
+      {"queued-matching", testQueuedResponseMatching},
+      {"deferred-subdevices", testDeferredSubdevices},
+      {"unrelated-queued", testUnrelatedQueuedResponses},
+      {"queued-limits", testQueuedResponseLimits},
+      {"queued-failures", testQueuedResponseFailures},
+      {"queued-cancellation", testQueuedResponseCancellation},
       {"queue-cancellation", testQueueAndCancellation},
       {"dmx-scheduling", testDMXScheduling},
       {"discovery", testDiscovery},
