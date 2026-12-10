@@ -131,6 +131,18 @@ bool matchesResponse(const Message &request, const Message &response);
 size_t encodeDiscovery(UID uid, uint8_t *out, size_t capacity);
 bool decodeDiscovery(const uint8_t *data, size_t size, UID *uid);
 
+// Metadata and packet bytes from one coherent receive operation. Timestamp
+// zero is valid (micros() rolls over); consult the validity flags instead.
+struct ReceiveResult {
+  size_t size = 0;  // Complete packet bytes copied to the caller's buffer.
+  bool activity = false;  // Complete/partial packet or undecodable activity.
+  bool error = false;
+  bool startValid = false;
+  bool endValid = false;  // Actual last-slot end, not idle detection time.
+  uint32_t start = 0;
+  uint32_t end = 0;
+};
+
 // The protocol engine can be tested independently of a particular UART.
 // Implementations copy outgoing data before returning from send().
 class Transport {
@@ -141,14 +153,13 @@ class Transport {
   virtual bool healthy() const = 0;
   virtual uint32_t now() const = 0;
   virtual uint32_t lastTransmitEnd() const = 0;
-  virtual bool receiveStarted() const = 0;
-  virtual uint32_t receiveStart() const = 0;
-  virtual uint32_t lastReceiveEnd() const = 0;
   virtual void listenForDiscovery(bool enabled) = 0;
   virtual void clear() = 0;
-  // Returns a complete packet, or zero. error indicates bus activity that
-  // could not be decoded, including discovery collisions and buffer overflow.
-  virtual size_t receive(uint8_t *out, size_t capacity, bool *error) = 0;
+  // Copy/consume a completed packet and capture its metadata atomically.
+  // Partial activity is not consumed and has no valid packet-end timestamp.
+  // Raw errors may have neither timestamp. Completed packets require both.
+  // Insufficient capacity discards the packet and reports error with size 0.
+  virtual ReceiveResult receive(uint8_t *out, size_t capacity) = 0;
 };
 
 }  // namespace rdm

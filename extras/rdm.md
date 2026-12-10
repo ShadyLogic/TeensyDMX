@@ -47,6 +47,38 @@ and restores RX. The port remains unhealthy and ignores stale completions;
 `port.end()` followed by `port.begin(directionCallback)` after handling the
 fault. Timer failures use the same recovery path.
 
+## Custom transports and receive snapshots
+
+Custom `Transport` implementations must implement
+`ReceiveResult receive(uint8_t *out, size_t capacity)`. This replaces the former
+three-argument `receive()` and the separate `receiveStarted()`, `receiveStart()`
+and `lastReceiveEnd()` virtual methods; existing custom transports and callers
+of those methods must migrate. Controller and responder application APIs are
+unchanged.
+
+The result describes the same receive state as the bytes copied to `out`:
+
+* `size` is the complete packet length copied, or zero when none is available.
+* `activity` covers completed or partial packets and undecodable bus activity.
+  `error` reports UART errors, collisions and buffer overflow.
+* `start` and `end` describe packet start and actual last-slot end, in the same
+  wrapping microsecond clock as `now()`. Their validity flags distinguish
+  unavailable timestamps from a valid timestamp equal to zero.
+* Partial packets remain in progress, with no valid end timestamp. Raw errors
+  may have neither timestamp. Completed packets require both timestamps for
+  controller validation; missing timing produces `kInvalidResponse`.
+* Insufficient output capacity discards a completed packet with `error` set
+  and `size` zero. Reading consumes reported errors, but not partial activity.
+
+`TeensyPort` latches complete-packet timestamps before publishing its mailbox.
+It captures metadata and copies/consumes the packet in one atomic section, with
+at most 257 packet bytes copied directly to the caller. Later receive activity
+cannot change the returned metadata. Discovery collision/idle detection retains
+the final byte's timestamp rather than substituting the later detection time.
+Custom transports must provide the same coherent snapshot guarantee; wrapping
+the old independent getters does not suffice. Atomic-section duration and
+interrupt behavior still require measurement on the target hardware.
+
 ## Controller
 
 See [RDMController](../examples/RDMController/RDMController.ino) for a complete
@@ -202,6 +234,17 @@ NACK reasons are returned separately. Aggregation is bounded by the response
 buffer, follow-ups are limited to 64 across timers, queue reads, and overflow
 fragments, and one logical transaction is limited to 30 seconds. Exhausting queue
 polling or the transaction time budget returns `kTimeout`.
+
+Expiration of the logical time budget reports `kTimeout` even while TX is still
+in flight. It does not free the physical bus: outstanding normal exchanges
+retain the 35ms response window plus the 3ms guard from actual request end.
+Discovery uses its 5.8ms window and broadcasts use the 2.8ms no-reply wait,
+each followed by the guard. Cancellation uses the same reservation rules.
+When TX has not finished, the reservation is established after its actual end
+timestamp becomes available. Requests between exchanges retain only the normal
+guard; background DMX in flight is drained without adding a response window.
+Longer existing reservations are preserved.
+
 Malformed responses still fail validation; a fresh valid NACK for the operation
 or the queue read returns `kNack`. Cancellation stops pending queue reads without
 reissuing the original GET or SET.
@@ -209,8 +252,18 @@ reissuing the original GET or SET.
 The controller accepts response starts within 2.8ms of the request end, with
 100us additional detection allowance before declaring silence. Normal packet
 completion is bounded at 35ms, allowing maximum-length packets with inter-slot
-gaps. Discovery collection is bounded at 5.8ms. Subsequent controller packets
-have a conservative 3ms guard interval. Every transmitted discovery-branch
+gaps. Discovery collection is bounded at 5.8ms from request end. A complete
+discovery packet ending exactly at that boundary is accepted; one ending later
+returns `kInvalidResponse`. A timely packet remains valid when foreground
+polling runs after the deadline. These decisions use the receive snapshot's
+packet timestamps and rollover-safe elapsed arithmetic. Invalid discovery
+encoding or raw receive errors still report `kCollision`.
+
+The 5.8ms collection boundary is the controller's policy, based on the discovery
+reservation in E1.20-2006 Table 3-2; that table specifies a minimum time before
+the next controller packet, rather than a separate normative receive cutoff.
+Subsequent controller packets have a conservative 3ms guard interval. Every
+transmitted discovery-branch
 request also reserves the bus until at least 5.8ms after its final stop bit,
 even if a UID or collision is reported earlier. Both DMX and RDM honor the later
 of that reservation and the existing guard. Cancellation preserves outstanding
@@ -360,9 +413,11 @@ results, overflow aggregation, queue pressure, cancellation, timer rollover,
 DMX scheduling, collision discovery, port state transitions, and responder
 turnaround. Regression tests cover missing transmit completion, stale completion
 callbacks, restart after a fault, and discovery reservations with early replies,
-collisions, silence, cancellation, delayed polling, and clock rollover. UART and
-timer stubs exercise the port logic but do not emulate
-register behavior, interrupt latency, or analog collisions.
+collisions, silence, cancellation, delayed polling, and clock rollover. Tests
+also cover overall deadline expiry across TX/response/delay states,
+normal and discovery timing validation, absent timestamps, and receive activity
+injected at snapshot boundaries. UART and timer stubs exercise the port logic
+but do not emulate register behavior, interrupt latency, or analog collisions.
 
 Before deploying, measure BREAK/MAB and driver turnaround with a scope or logic
 analyzer. Exercise discovery with several real fixtures and an RDM splitter,

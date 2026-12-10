@@ -187,25 +187,28 @@ void TeensyPort::listenForDiscovery(bool enabled) {
   }
 }
 
-size_t TeensyPort::receive(uint8_t *out, size_t capacity, bool *error) {
-  size_t size = 0;
+ReceiveResult TeensyPort::receive(uint8_t *out, size_t capacity) {
+  ReceiveResult result;
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
-    if (error != nullptr) {
-      *error = error_;
-    }
+    result.error = error_;
+    result.activity = ready_ || inFrame_ || rxSize_ > 0 || error_;
+    result.startValid = ready_ || inFrame_ || rxSize_ > 0;
+    result.endValid = ready_;
+    result.start = ready_ ? packetStart_ : receiveStart_;
+    result.end = ready_ ? packetEnd_ : 0;
     if (ready_) {
       if (out != nullptr && capacity >= rxSize_) {
-        size = rxSize_;
-        std::copy_n(rx_, size, out);
-      } else if (error != nullptr) {
-        *error = true;
+        result.size = rxSize_;
+        std::copy_n(rx_, result.size, out);
+      } else {
+        result.error = true;
       }
       rxSize_ = 0;
       ready_ = false;
     }
     error_ = false;
   }
-  return size;
+  return result;
 }
 
 size_t TeensyPort::readDMX(uint8_t *out, size_t capacity, size_t startChannel) {
@@ -360,6 +363,10 @@ void TeensyPort::packetComplete(uint32_t time) {
       arm(elapsed < 176 ? 176 - elapsed : 1);
     }
   } else {
+    // Freeze the packet's timing before publishing the mailbox. Idle/collision
+    // detection may occur later than the final byte actually received.
+    packetStart_ = receiveStart_;
+    packetEnd_ = lastByteTime_;
     ready_ = true;
   }
 }

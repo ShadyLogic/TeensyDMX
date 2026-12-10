@@ -105,7 +105,7 @@ class Controller final {
   bool enqueue(CommandClass command, UID destination, uint16_t parameter,
                uint16_t subDevice, const uint8_t *data, size_t size,
                Callback callback, void *context);
-  void finish(Status status);
+  void finish(Status status, bool responsePending = false);
   void reserveBusUntil(uint32_t deadline);
   void response(const Message &message);
   void requestQueuedMessage(uint32_t delay);
@@ -149,7 +149,7 @@ class Controller final {
   bool dmxTransmitting_ = false;
   bool yieldDMX_ = false;
   bool draining_ = false;
-  bool drainResponseWait_ = false;
+  uint32_t drainResponseWindow_ = 0;
 };
 
 }  // namespace rdm

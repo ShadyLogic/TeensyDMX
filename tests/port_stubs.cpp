@@ -1,6 +1,9 @@
 #include "RDMPort.h"
 
 uint32_t testMicros = 0;
+int testAtomicDepth = 0;
+std::function<void()> testBeforeAtomic;
+std::function<void()> testAfterAtomic;
 namespace qindesign {
 namespace teensydmx {
 void Receiver::byte(rdm::TeensyPort &port, uint8_t byte, uint32_t time) {

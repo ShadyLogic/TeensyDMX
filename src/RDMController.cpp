@@ -147,14 +147,22 @@ void Controller::reserveBusUntil(uint32_t deadline) {
   guard_ = true;
 }
 
-void Controller::finish(Status status) {
-  // Cancelling the API request cannot cancel a responder already using the
-  // wire. Reserve its remaining response window before resuming bus output.
-  const bool waitForCancelledResponse = status == Status::kCancelled &&
+void Controller::finish(Status status, bool responsePending) {
+  // Logical timeout/cancellation cannot cancel an outstanding wire exchange.
+  // Reserve from request EOP, or defer that reservation until TX drains.
+  const bool outstanding = responsePending &&
       (state_ == State::kTransmitting || state_ == State::kWaiting);
+  const bool transmitting = transport_.transmitting();
+  const bool broadcast = wireRequest_.destination.isBroadcast() ||
+                         wireRequest_.subDevice == 0xffff;
+  uint32_t responseWindow = 0;
+  if (outstanding) {
+    responseWindow = discoveryBranch() ? kDiscoveryTimeout :
+        broadcast ? kBroadcastWait : kResponseTimeout;
+  }
   const bool reserveDiscoveryWindow = discoveryBranch() &&
       (state_ == State::kTransmitting || state_ == State::kWaiting) &&
-      !transport_.transmitting();
+      !transmitting;
   // A replay is useful data, but is not proof that the lost advancing request
   // reached the responder. Never turn an old cached ACK into fresh success.
   result_.status = result_.queuedReplay &&
@@ -163,11 +171,14 @@ void Controller::finish(Status status) {
   Callback callback = active_.callback;
   void *context = active_.context;
   state_ = State::kIdle;
-  draining_ = transport_.transmitting();
-  drainResponseWait_ = draining_ && waitForCancelledResponse;
+  draining_ = transmitting;
+  drainResponseWindow_ = draining_ ? responseWindow : 0;
   transport_.listenForDiscovery(false);
-  reserveBusUntil(transport_.now() + kPacketSpacing +
-                  (waitForCancelledResponse ? kResponseTimeout : 0));
+  reserveBusUntil(transport_.now() + kPacketSpacing);
+  if (outstanding && !transmitting) {
+    reserveBusUntil(transport_.lastTransmitEnd() + responseWindow +
+                    kPacketSpacing);
+  }
   if (reserveDiscoveryWindow) {
     // An early UID or collision does not rule out later responder activity.
     // E1.20 Table 3-2 reserves 5.8ms from discovery request EOP to the next
@@ -370,6 +381,10 @@ void Controller::poll() {
     }
     return;
   }
+  if (state_ != State::kIdle && time - started_ >= kTransactionTimeout) {
+    finish(Status::kTimeout, true);
+    return;
+  }
   if (dmxTransmitting_ || draining_) {
     if (transport_.transmitting()) {
       return;
@@ -380,13 +395,8 @@ void Controller::poll() {
     dmxTransmitting_ = false;
     draining_ = false;
     reserveBusUntil(transport_.lastTransmitEnd() + kPacketSpacing +
-                    (drainResponseWait_ ? kResponseTimeout : 0));
-    drainResponseWait_ = false;
-  }
-  if (state_ != State::kIdle && time - started_ >= kTransactionTimeout &&
-      !transport_.transmitting()) {
-    finish(Status::kTimeout);
-    return;
+                    drainResponseWindow_);
+    drainResponseWindow_ = 0;
   }
   if (state_ == State::kTransmitting) {
     if (transport_.transmitting()) {
@@ -396,26 +406,33 @@ void Controller::poll() {
     state_ = State::kWaiting;
   }
   if (state_ == State::kWaiting) {
-    const bool started = transport_.receiveStarted();
-    const bool late = started &&
-        transport_.receiveStart() - waitStarted_ > kResponseStartTimeout;
-    bool error = false;
-    const size_t size = transport_.receive(packet_, sizeof(packet_), &error);
-    const bool tooLong = size > 0 &&
-        transport_.lastReceiveEnd() - waitStarted_ > kResponseTimeout;
+    const ReceiveResult received = transport_.receive(packet_, sizeof(packet_));
+    const uint32_t receivedAt = transport_.now();
+    const size_t size = received.size;
+    const bool late = received.startValid &&
+        received.start - waitStarted_ > kResponseStartTimeout;
+    const uint32_t receiveTimeout = discoveryBranch() ?
+        kDiscoveryTimeout : kResponseTimeout;
+    const bool missingTiming = size > 0 &&
+        (!received.startValid || !received.endValid);
+    const bool tooLong = size > 0 && received.endValid &&
+        received.end - waitStarted_ > receiveTimeout;
     if (size > 0) {
       // Packet spacing is a bus constraint, separate from RDM eligibility.
       // Establish it before callbacks or any continuation can enable DMX.
-      reserveBusUntil(transport_.lastReceiveEnd() + kPacketSpacing);
-    } else if (error) {
+      const uint32_t end = received.endValid ? received.end : receivedAt;
+      reserveBusUntil(end + kPacketSpacing);
+    } else if (received.error) {
       // Raw errors need not have an end-of-packet timestamp.
-      reserveBusUntil(time + kPacketSpacing);
+      reserveBusUntil(receivedAt + kPacketSpacing);
     }
-    invalid_ |= error || late || tooLong;
+    invalid_ |= received.error || late || tooLong || missingTiming;
     if (discoveryBranch()) {
-      if (size > 0 || error) {
+      if (size > 0 || received.error) {
         UID uid;
-        if (!error && !late && decodeDiscovery(packet_, size, &uid)) {
+        if (late || tooLong || missingTiming) {
+          finish(Status::kInvalidResponse);
+        } else if (!received.error && decodeDiscovery(packet_, size, &uid)) {
           result_.discoveredUID = uid;
           finish(Status::kSuccess);
         } else {
@@ -425,7 +442,8 @@ void Controller::poll() {
       }
     } else if (size > 0) {
       Message message;
-      if (!error && !late && !tooLong && decode(packet_, size, &message)) {
+      if (!received.error && !late && !tooLong && !missingTiming &&
+          decode(packet_, size, &message)) {
         response(message);
         if (state_ != State::kWaiting) {
           return;
@@ -439,17 +457,15 @@ void Controller::poll() {
                            !discoveryBranch();
     // Invalid activity remains activity after receive() clears the transport's
     // flags. Do not collapse an incomplete/corrupt response window to silence.
-    const uint32_t receiveTimeout = discoveryBranch() ?
-        kDiscoveryTimeout : kResponseTimeout;
     const uint32_t timeout = broadcast ? kBroadcastWait :
-        (started || invalid_ ? receiveTimeout :
-                              kResponseStartTimeout + kReceiveDetectionAllowance);
-    if (time - waitStarted_ < timeout) {
+        (received.activity || invalid_ ? receiveTimeout :
+            kResponseStartTimeout + kReceiveDetectionAllowance);
+    if (receivedAt - waitStarted_ < timeout) {
       return;
     }
     // Silence and incomplete/invalid activity finish collection at this
     // decision point. Both DMX and RDM must wait through the following guard.
-    reserveBusUntil(time + kPacketSpacing);
+    reserveBusUntil(receivedAt + kPacketSpacing);
     if (broadcast) {
       finish(Status::kBroadcast);
     } else if (isQueuedMessageRequest(wireRequest_)) {
@@ -458,7 +474,7 @@ void Controller::poll() {
       }
     } else if (!invalid_ && active_.message.commandClass == CommandClass::kGet &&
                continuations_ == 0 && retries_++ < 2) {
-      due_ = time + kPacketSpacing;
+      due_ = receivedAt + kPacketSpacing;
       state_ = State::kDelay;
     } else {
       finish(invalid_ ? Status::kInvalidResponse : Status::kTimeout);
@@ -510,7 +526,7 @@ void Controller::cancel(void *context) {
   }
   cancelling_ = true;
   if (state_ != State::kIdle && active_.context == context) {
-    finish(Status::kCancelled);
+    finish(Status::kCancelled, true);
   }
   const size_t count = queued_;
   for (size_t i = 0; i < count; ++i) {

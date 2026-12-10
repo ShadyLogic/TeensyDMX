@@ -44,6 +44,20 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Preserve outstanding RDM response reservations when the overall transaction
+  deadline expires, including TX still in flight or completed but not yet
+  observed. Timeout and cancellation reserve from actual request end; requests
+  between exchanges do not add a response window. See
+  [#17](https://github.com/ShadyLogic/TeensyDMX/issues/17).
+* Capture RDM packet bytes, activity, errors and valid start/end timestamps in
+  one atomic receive snapshot. Custom transports must migrate to
+  `ReceiveResult receive(uint8_t *, size_t)`; the separate timing getters and
+  three-argument receive interface were removed. See
+  [#18](https://github.com/ShadyLogic/TeensyDMX/issues/18).
+* Reject discovery packets completed after the 5.8ms collection boundary with
+  `kInvalidResponse`, while accepting timely packets despite delayed polling.
+  Cover the inclusive boundary, clock rollover and coherent receive timing.
+  See [#7](https://github.com/ShadyLogic/TeensyDMX/issues/7).
 * Enforce the RDM bus guard for both DMX and RDM during continuations, recovery
   and retries. Use actual receive-end timestamps for complete responses,
   retain response windows after invalid activity, and preserve longer existing

@@ -26,12 +26,9 @@ class TeensyPort final : public Transport {
   bool healthy() const override { return began_ && !fault_; }
   uint32_t now() const override;
   uint32_t lastTransmitEnd() const override { return transmitEnd_; }
-  bool receiveStarted() const override { return inFrame_ || rxSize_ > 0 || ready_; }
-  uint32_t receiveStart() const override { return receiveStart_; }
-  uint32_t lastReceiveEnd() const override { return lastByteTime_; }
   void listenForDiscovery(bool enabled) override;
   void clear() override;
-  size_t receive(uint8_t *out, size_t capacity, bool *error) override;
+  ReceiveResult receive(uint8_t *out, size_t capacity) override;
   // Reads the latest complete DMX frame (or part of it). Returns copied bytes,
   // or zero when no frame is available. Channel zero is the start code.
   size_t readDMX(uint8_t *out, size_t capacity, size_t startChannel = 0);
@@ -79,6 +76,8 @@ class TeensyPort final : public Transport {
   volatile bool inFrame_ = false;
   volatile uint32_t lastByteTime_ = 0;
   volatile uint32_t receiveStart_ = 0;
+  uint32_t packetStart_ = 0;
+  uint32_t packetEnd_ = 0;
   uint8_t dmx_[kDMXBufferSize]{};
   volatile size_t dmxSize_ = 0;
   volatile bool dmxReady_ = false;
