@@ -407,7 +407,7 @@ void Controller::poll() {
   }
   if (state_ == State::kWaiting) {
     const ReceiveResult received = transport_.receive(packet_, sizeof(packet_));
-    const uint32_t receivedAt = transport_.now();
+    const uint32_t handledAt = transport_.now();
     const size_t size = received.size;
     const bool late = received.startValid &&
         received.start - waitStarted_ > kResponseStartTimeout;
@@ -420,11 +420,11 @@ void Controller::poll() {
     if (size > 0) {
       // Packet spacing is a bus constraint, separate from RDM eligibility.
       // Establish it before callbacks or any continuation can enable DMX.
-      const uint32_t end = received.endValid ? received.end : receivedAt;
+      const uint32_t end = received.endValid ? received.end : handledAt;
       reserveBusUntil(end + kPacketSpacing);
     } else if (received.error) {
       // Raw errors need not have an end-of-packet timestamp.
-      reserveBusUntil(receivedAt + kPacketSpacing);
+      reserveBusUntil(handledAt + kPacketSpacing);
     }
     invalid_ |= received.error || late || tooLong || missingTiming;
     if (discoveryBranch()) {
@@ -460,12 +460,15 @@ void Controller::poll() {
     const uint32_t timeout = broadcast ? kBroadcastWait :
         (received.activity || invalid_ ? receiveTimeout :
             kResponseStartTimeout + kReceiveDetectionAllowance);
-    if (receivedAt - waitStarted_ < timeout) {
+    // Expire only an observation made strictly after the inclusive deadline.
+    // An ISR may complete the packet after this snapshot, even within the
+    // deadline's final microsecond. A later clock read cannot expire it.
+    if (received.observedAt - waitStarted_ <= timeout) {
       return;
     }
     // Silence and incomplete/invalid activity finish collection at this
     // decision point. Both DMX and RDM must wait through the following guard.
-    reserveBusUntil(receivedAt + kPacketSpacing);
+    reserveBusUntil(handledAt + kPacketSpacing);
     if (broadcast) {
       finish(Status::kBroadcast);
     } else if (isQueuedMessageRequest(wireRequest_)) {
@@ -474,7 +477,7 @@ void Controller::poll() {
       }
     } else if (!invalid_ && active_.message.commandClass == CommandClass::kGet &&
                continuations_ == 0 && retries_++ < 2) {
-      due_ = receivedAt + kPacketSpacing;
+      due_ = handledAt + kPacketSpacing;
       state_ = State::kDelay;
     } else {
       finish(invalid_ ? Status::kInvalidResponse : Status::kTimeout);

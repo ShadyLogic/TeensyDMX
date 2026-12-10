@@ -190,6 +190,7 @@ void TeensyPort::listenForDiscovery(bool enabled) {
 ReceiveResult TeensyPort::receive(uint8_t *out, size_t capacity) {
   ReceiveResult result;
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    result.observedAt = micros();
     result.error = error_;
     result.activity = ready_ || inFrame_ || rxSize_ > 0 || error_;
     result.startValid = ready_ || inFrame_ || rxSize_ > 0;

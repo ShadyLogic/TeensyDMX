@@ -44,6 +44,10 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Evaluate RDM receive deadlines using an observation timestamp captured
+  atomically with packet state. Preserve the inclusive deadline when an ISR
+  completes a packet immediately after an incomplete snapshot. Custom
+  transports must populate `ReceiveResult::observedAt` on every receive.
 * Preserve outstanding RDM response reservations when the overall transaction
   deadline expires, including TX still in flight or completed but not yet
   observed. Timeout and cancellation reserve from actual request end; requests

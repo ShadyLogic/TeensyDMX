@@ -72,6 +72,7 @@ class FakeTransport final : public rdm::Transport {
   std::function<void()> afterReceive;
   bool receiveStartValid = true;
   bool receiveEndValid = true;
+  bool receiveReady = true;
 
   bool send(const uint8_t *data, size_t size, bool withBreak) override {
     if (busy_ || !good) {
@@ -100,10 +101,11 @@ class FakeTransport final : public rdm::Transport {
       callback();
     }
     rdm::ReceiveResult result;
+    result.observedAt = time;
     result.activity = receiveStarted();
     result.startValid = result.activity && receiveStartValid;
     result.start = result.startValid ? receiveStart_ : 0;
-    if (result.activity && reached(time, receiveDue_)) {
+    if (result.activity && receiveReady && reached(time, receiveDue_)) {
       result.error = collision_;
       result.endValid = !incoming_.empty() && receiveEndValid;
       result.end = result.endValid ? receiveDue_ : 0;
@@ -1952,6 +1954,8 @@ void testTimeoutBusGuard() {
         controller.poll();
         CHECK(transport.sent.size() == static_cast<size_t>(target));
         transport.advance(1);
+        controller.poll();  // An observation exactly at the deadline can wait.
+        transport.advance(1);
         controller.poll();  // Recovery, retry, or failure reserves a bus guard.
         const uint32_t decisionAt = transport.time;
         transport.time = decisionAt + 2999;
@@ -2408,6 +2412,7 @@ void testPortReceiveSnapshot() {
     CHECK(received.size == size && !received.error && received.activity);
     CHECK(received.startValid && received.start == start);
     CHECK(received.endValid && received.end == packetEnd);
+    CHECK(received.observedAt == packetEnd && received.observedAt != testMicros);
     CHECK(std::equal(out, out + size, packet));
     // The next frame arrived immediately after the mailbox was consumed.
     CHECK(port.receive(out, sizeof(out)).start == start + 20000);
@@ -2419,6 +2424,7 @@ void testPortReceiveSnapshot() {
     received = port.receive(out, sizeof(out));
     CHECK(received.size == size && received.start == start + 40000);
     CHECK(received.end == start + 40000 + 188 + size*44);
+    CHECK(received.observedAt == received.end);
     CHECK(!port.receive(out, sizeof(out)).activity);
 
     Receiver::error(port);  // Raw UART error without a frame or timestamp.
@@ -2458,6 +2464,7 @@ void testPortReceiveSnapshot() {
   feedPacket(port, packet, size, uint32_t{0} - 188 - size*44);
   auto received = port.receive(packet, sizeof(packet));
   CHECK(received.size == size && received.endValid && received.end == 0);
+  CHECK(received.observedAt == 0);
 }
 
 void testControllerReceiveSnapshot() {
@@ -2498,7 +2505,7 @@ void testControllerReceiveSnapshot() {
         controller.poll();
         if (!discovery && timing != 0) {
           CHECK(completion.calls == 0);
-          transport.time = requestEnd + 35000;
+          transport.time = requestEnd + 35001;
           controller.poll();
         }
         CHECK(completion.calls == 1);
@@ -2540,6 +2547,59 @@ void testControllerReceiveSnapshot() {
     controller.poll();
     CHECK(transport.sent.size() == 2);
     CHECK((transport.sent.back()[0] == 0) == dmx);
+  }
+}
+
+void testReceiveDeadlineSnapshotRace() {
+  for (bool discovery : {false, true}) {
+    const uint32_t window = discovery ? 5800 : 35000;
+    for (uint32_t start : {uint32_t{100000}, uint32_t{0xfffff000}}) {
+      for (uint32_t beforeDeadline : {uint32_t{1}, uint32_t{0}}) {
+        for (uint32_t late : {uint32_t{0}, uint32_t{1}}) {
+          FakeTransport transport;
+          transport.time = start;
+          transport.receiveReady = false;  // Final-byte ISR has not published yet.
+          rdm::Controller controller(transport, kController);
+          Completion completion;
+          transport.onRequest = [&](const rdm::Message &request) {
+            if (discovery) {
+              transport.injectDiscovery(kDevice);
+            } else {
+              transport.inject(reply(request));
+            }
+            transport.delayCompletion(window + late -
+                (transport.lastReceiveEnd() - transport.lastTransmitEnd()));
+          };
+          if (discovery) {
+            uint8_t range[12]{};
+            rdm::UID::broadcast().write(range + 6);
+            CHECK(controller.discoveryCommand(rdm::UID::broadcast(),
+                rdm::pid::kDiscUniqueBranch, range, sizeof(range),
+                Completion::completed, &completion));
+          } else {
+            CHECK(controller.get(kDevice, 0x8000, 0, Completion::completed, &completion));
+          }
+          controller.poll();
+          transport.advance(2000);
+          controller.poll();
+          const uint32_t requestEnd = transport.lastTransmitEnd();
+          transport.time = requestEnd + window - beforeDeadline;
+          transport.afterReceive = [&]() {
+            // Complete immediately after the incomplete snapshot, including
+            // within the same microsecond as an exact-boundary observation.
+            transport.receiveReady = true;
+            transport.time = requestEnd + window + 2;
+          };
+          controller.poll();
+          CHECK(completion.calls == 0 && transport.sent.size() == 1);
+          controller.poll();  // Consume the now-complete packet, using its EOP.
+          CHECK(completion.calls == 1 && transport.sent.size() == 1);
+          CHECK(completion.result.status == (late ?
+              rdm::Controller::Status::kInvalidResponse : rdm::Controller::Status::kSuccess));
+          if (discovery && !late) { CHECK(completion.result.discoveredUID == kDevice); }
+        }
+      }
+    }
   }
 }
 
@@ -2702,6 +2762,7 @@ int main(int argc, char **argv) {
       {"deadline-between-exchanges", testDeadlineBetweenExchanges},
       {"port-receive-snapshot", testPortReceiveSnapshot},
       {"controller-receive-snapshot", testControllerReceiveSnapshot},
+      {"receive-deadline-snapshot-race", testReceiveDeadlineSnapshotRace},
     };
     CHECK(argc <= 2);
     size_t count = 0;

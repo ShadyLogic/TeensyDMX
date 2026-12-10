@@ -58,6 +58,10 @@ unchanged.
 
 The result describes the same receive state as the bytes copied to `out`:
 
+* `observedAt` is the time captured with that state, using the wrapping clock
+  of `now()`. It is required on every receive, even without activity; zero is
+  valid. Custom transports must capture it in the same atomic operation as
+  the receive state, before consuming a packet.
 * `size` is the complete packet length copied, or zero when none is available.
 * `activity` covers completed or partial packets and undecodable bus activity.
   `error` reports UART errors, collisions and buffer overflow.
@@ -76,7 +80,12 @@ at most 257 packet bytes copied directly to the caller. Later receive activity
 cannot change the returned metadata. Discovery collision/idle detection retains
 the final byte's timestamp rather than substituting the later detection time.
 Custom transports must provide the same coherent snapshot guarantee; wrapping
-the old independent getters does not suffice. Atomic-section duration and
+the old independent getters does not suffice. Collection expires only when
+`observedAt` is strictly past the applicable inclusive deadline. If an ISR
+completes a packet just after an incomplete snapshot at or before that deadline,
+the next poll evaluates its actual packet timestamps. A separate current-time
+read is used for processing-time bus guards, not to expire the older snapshot.
+Atomic-section duration and
 interrupt behavior still require measurement on the target hardware.
 
 ## Controller

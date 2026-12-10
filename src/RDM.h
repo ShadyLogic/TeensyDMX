@@ -134,6 +134,9 @@ bool decodeDiscovery(const uint8_t *data, size_t size, UID *uid);
 // Metadata and packet bytes from one coherent receive operation. Timestamp
 // zero is valid (micros() rolls over); consult the validity flags instead.
 struct ReceiveResult {
+  // Always valid, even without activity. Capture with the receive state so
+  // deadline decisions cannot apply a later clock reading to an old snapshot.
+  uint32_t observedAt = 0;
   size_t size = 0;  // Complete packet bytes copied to the caller's buffer.
   bool activity = false;  // Complete/partial packet or undecodable activity.
   bool error = false;
@@ -155,7 +158,8 @@ class Transport {
   virtual uint32_t lastTransmitEnd() const = 0;
   virtual void listenForDiscovery(bool enabled) = 0;
   virtual void clear() = 0;
-  // Copy/consume a completed packet and capture its metadata atomically.
+  // Copy/consume a completed packet and capture its metadata and observation
+  // time atomically, including observations without a completed packet.
   // Partial activity is not consumed and has no valid packet-end timestamp.
   // Raw errors may have neither timestamp. Completed packets require both.
   // Insufficient capacity discards the packet and reports error with size 0.
