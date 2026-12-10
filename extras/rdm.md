@@ -83,6 +83,15 @@ Use `cancel(context)` to cancel both queued and active requests for a particular
 context. Cancellation lets a packet already on the wire finish and reserves the
 remaining response window before another packet can start.
 
+Explicit `GET:QUEUED_MESSAGE` calls must target root subdevice 0 and supply
+exactly one selector byte: `kGetLastMessage` (1), `kAdvisory` (2), `kWarning` (3),
+or `kError` (4). These are this implementation's supported queue selectors,
+following E1.20-2006 section 10.3.1 and Table 10-1. `kNone`, unsupported selector
+values, missing/extra data, and non-root queue reads return `false` immediately.
+Rejected requests consume no queue capacity, send no packet, and invoke no
+completion callback. Caller-supplied fields are never silently corrected;
+other GET PIDs retain their generic parameter handling.
+
 Responses are checked for checksum, lengths, addresses, transaction number,
 command class, subdevice, PID, and response type. Ordinary GET timeouts permit
 two retries before failing. SET requests are never automatically retried because
@@ -95,8 +104,37 @@ addressed to the root device even for a deferred subdevice operation. Queued
 replies retain wire address and transaction checks, but may carry a different
 PID, response command class, or subdevice. Only an entry matching all three
 fields of the original operation completes it. Valid unrelated entries are
-consumed and discarded; their data and NACK reasons do not enter the result.
-The controller then fetches the next entry with a new transaction number.
+consumed and passed to an optional queued-message callback; their data and NACK
+reasons do not enter the active result. The controller then fetches the next
+entry with a new transaction number.
+
+Register the callback with `setQueuedMessageCallback(callback, context)`. Its
+signature is `void(const rdm::Message &, bool queuedReplay, void *context)`.
+It runs only in foreground `poll()`, once for each consumed meaningful entry,
+and receives the complete decoded header and parameter data. This includes
+unrelated GET/SET replies, nonempty status records, NACKs, timers, and overflow
+fragments. Inspect the response type before interpreting parameter data;
+notifications are individual messages rather than aggregated overflow results.
+Status ACKs with no parameter data are suppressed. A zero-length SET ACK is
+still meaningful and is delivered. Malformed status envelopes/record lengths
+and invalid wire replies are not delivered.
+
+The message reference is valid only during the callback; copy it to retain it.
+`queuedReplay` identifies automatic `GET_LAST_MESSAGE` recovery, whose cached
+data may be stale. Delivery is per received entry, with no deduplication across
+separate queue reads. Explicit application queue reads and the active
+operation's matching reply go only to their completion callback.
+
+The callback may enqueue requests, cancel requests, or replace/clear itself.
+Cancellation invokes the affected completion callbacks synchronously; if the
+active operation is cancelled, no further continuation is scheduled for it.
+Recursive `poll()` calls are ignored. Replacement applies to subsequent
+notifications. Configure the callback from foreground code and keep it short.
+Passing `nullptr` clears it; with no callback, unrelated entries are discarded.
+The callback does not initiate background queue polling. Polling remains
+subject to the shared continuation and time limits, including after callbacks.
+See the [controller example](../examples/RDMController/RDMController.ino) for a
+notification handler.
 
 As specified in [E1.20 section 10.3.1](https://tsp.esta.org/tsp/documents/docs/E1-20RDM_2006.pdf#page=56),
 an empty queue returns `STATUS_MESSAGES`, possibly with no parameter data.
@@ -125,8 +163,9 @@ and does not set this flag unless automatic recovery was needed.
 
 An empty status reply during recovery provides no cached entry: an explicit
 queue read ends with `kTimeout`, while a deferred operation resumes bounded
-advancing reads after 100ms. Unrelated replay entries are discarded and polling
-continues without marking the active result as replayed. A cached matching
+advancing reads after 100ms. Unrelated replay entries use the queued-message
+callback with `queuedReplay` set (or are discarded if none is registered).
+Polling continues without marking the active result as replayed. A cached matching
 reply is returned as uncertain rather than repeatedly advancing the queue in
 search of a supposedly fresher copy. Repeated recovery failures return
 `kTimeout` for silence or `kInvalidResponse` for invalid replies.

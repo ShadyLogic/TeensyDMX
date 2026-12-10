@@ -27,6 +27,17 @@ void deviceInfoReceived(const rdm::Controller::Result &result, void *) {
   }
 }
 
+void queuedMessageReceived(const rdm::Message &message, bool queuedReplay, void *) {
+  Serial.print("Queued PID: ");
+  Serial.print(message.parameter, HEX);
+  Serial.print("; subdevice: ");
+  Serial.print(message.subDevice);
+  if (queuedReplay) {
+    Serial.print(" (recovered snapshot)");
+  }
+  Serial.println();
+}
+
 void deviceFound(rdm::UID uid, void *) {
   Serial.print("Found ");
   Serial.print(uid.manufacturer(), HEX);
@@ -54,6 +65,7 @@ void setup() {
     return;
   }
   dmx[1] = 128;
+  controller.setQueuedMessageCallback(queuedMessageReceived);
   controller.setDMX(dmx, sizeof(dmx));
   discovery.start(devices, sizeof(devices)/sizeof(devices[0]),
                   deviceFound, discoveryComplete);

@@ -48,6 +48,7 @@ class Controller final {
     bool queuedReplay = false;
   };
   using Callback = void (*)(const Result &, void *);
+  using QueuedMessageCallback = void (*)(const Message &, bool, void *);
 
   Controller(Transport &transport, UID uid) : transport_(transport), uid_(uid) {}
   Controller(const Controller &) = delete;
@@ -59,6 +60,9 @@ class Controller final {
   // Queue reads recover with GET_LAST_MESSAGE and may return an uncertain
   // snapshot. Explicit QUEUED_MESSAGE overflow is unsupported; use the
   // original PID's GET request when retrieving multi-packet data.
+  // Explicit queue reads require subdevice 0 and exactly one status byte:
+  // kGetLastMessage, kAdvisory, kWarning or kError. Invalid reads return false
+  // without enqueueing a request or invoking its completion callback.
   bool get(UID destination, uint16_t parameter, uint16_t subDevice,
            Callback callback, void *context = nullptr,
            const uint8_t *data = nullptr, size_t size = 0);
@@ -71,6 +75,15 @@ class Controller final {
                         const uint8_t *data, size_t size,
                         Callback callback, void *context = nullptr);
   bool busy() const { return state_ != State::kIdle || queued_ > 0; }
+  // Reports unrelated entries consumed while waiting for a deferred reply.
+  // Called only from poll(); the Message reference is valid during callback.
+  // queuedReplay marks automatic GET_LAST_MESSAGE recovery, whose freshness
+  // is uncertain. Empty status ACKs and explicit queue reads are not reported.
+  // The callback may enqueue, cancel, or replace/clear itself. Recursive poll()
+  // is ignored. Cancelling the active request prevents its next queue read.
+  // With no callback, unrelated entries are discarded. Configure in foreground.
+  void setQueuedMessageCallback(QueuedMessageCallback callback,
+                                void *context = nullptr);
   // Cancels requests with this context. The wire packet, if already started,
   // finishes safely before another packet can be transmitted.
   void cancel(void *context);
@@ -108,6 +121,8 @@ class Controller final {
   Request active_;
   Message wireRequest_;
   Result result_;
+  QueuedMessageCallback queuedMessageCallback_ = nullptr;
+  void *queuedMessageContext_ = nullptr;
   State state_ = State::kIdle;
   uint8_t transaction_ = 0;
   uint8_t retries_ = 0;

@@ -17,6 +17,12 @@ constexpr uint32_t kQueuedMessagePollInterval = 100000;
 constexpr uint32_t kTransactionTimeout = 30000000;
 constexpr uint8_t kMaxContinuations = 64;
 constexpr uint8_t kMaxQueuedRetries = 2;
+constexpr size_t kStatusMessageSize = 9;
+
+bool isQueuedMessageStatus(uint8_t status) {
+  return status >= static_cast<uint8_t>(StatusType::kGetLastMessage) &&
+         status <= static_cast<uint8_t>(StatusType::kError);
+}
 
 bool isQueuedMessageRequest(const Message &message) {
   return message.commandClass == CommandClass::kGet &&
@@ -34,8 +40,19 @@ bool matchesOperation(const Message &request, const Message &response) {
 bool Controller::get(UID destination, uint16_t parameter, uint16_t subDevice,
                      Callback callback, void *context,
                      const uint8_t *data, size_t size) {
+  if (parameter == pid::kQueuedMessage &&
+      (subDevice != 0 || size != 1 || data == nullptr ||
+       !isQueuedMessageStatus(data[0]))) {
+    return false;
+  }
   return enqueue(CommandClass::kGet, destination, parameter, subDevice,
                  data, size, callback, context);
+}
+
+void Controller::setQueuedMessageCallback(
+    QueuedMessageCallback callback, void *context) {
+  queuedMessageCallback_ = callback;
+  queuedMessageContext_ = context;
 }
 
 bool Controller::set(UID destination, uint16_t parameter, uint16_t subDevice,
@@ -178,8 +195,9 @@ void Controller::requestQueuedMessage(uint32_t delay) {
 
 bool Controller::recoverQueuedMessage() {
   if (!isQueuedMessageRequest(wireRequest_) || wireRequest_.subDevice != 0 ||
-      wireRequest_.dataLength != 1 || wireRequest_.data[0] < 1 ||
-      wireRequest_.data[0] > 4 || queuedRetries_ == kMaxQueuedRetries) {
+      wireRequest_.dataLength != 1 ||
+      !isQueuedMessageStatus(wireRequest_.data[0]) ||
+      queuedRetries_ == kMaxQueuedRetries) {
     return false;
   }
   if (++continuations_ > kMaxContinuations ||
@@ -203,17 +221,24 @@ void Controller::response(const Message &message) {
     return;
   }
   const ResponseType type = static_cast<ResponseType>(message.portOrResponseType);
+  const bool queuedReply = isQueuedMessageRequest(wireRequest_);
+  const bool statusReply = queuedReply && message.parameter == pid::kStatusMessages &&
+      (type == ResponseType::kAck || type == ResponseType::kAckOverflow);
+  const bool emptyStatus = statusReply && type == ResponseType::kAck &&
+      message.dataLength == 0;
   // Validate control payloads before deciding whether a queue entry belongs to
   // this operation. A malformed unrelated entry is still a protocol error.
   if (((type == ResponseType::kAckTimer || type == ResponseType::kNackReason) &&
        message.dataLength != 2) ||
+      (statusReply &&
+       (message.commandClass != CommandClass::kGetResponse ||
+        message.subDevice != 0 || message.dataLength % kStatusMessageSize != 0)) ||
       (type == ResponseType::kAckOverflow &&
        (message.commandClass != CommandClass::kGetResponse ||
         message.dataLength == 0))) {
     invalid_ = true;
     return;
   }
-  const bool queuedReply = isQueuedMessageRequest(wireRequest_);
   const bool queueControl = queuedReply &&
       message.parameter == pid::kQueuedMessage;
   if (queueControl && (message.subDevice != 0 ||
@@ -221,8 +246,7 @@ void Controller::response(const Message &message) {
     invalid_ = true;
     return;
   }
-  if (queuedReply && recoveringQueue_ && type == ResponseType::kAck &&
-      message.parameter == pid::kStatusMessages && message.dataLength == 0) {
+  if (recoveringQueue_ && emptyStatus) {
     // A responder without a cached reply may return empty status. It provides
     // no recovered entry to an explicit queue read. Deferred work can still
     // become available, so resume bounded advancing reads in that case.
@@ -238,6 +262,15 @@ void Controller::response(const Message &message) {
     // A queue read consumes exactly one reply, which may describe another
     // operation or report status (including an empty queue). Fetch another
     // entry instead of expecting a second reply to this wire transaction.
+    if (queuedMessageCallback_ != nullptr && !emptyStatus) {
+      // This exchange has ended. Cancellation from the callback must not
+      // reserve another response window or leave a continuation scheduled.
+      state_ = State::kDelay;
+      queuedMessageCallback_(message, recoveringQueue_, queuedMessageContext_);
+      if (state_ != State::kDelay) {
+        return;
+      }
+    }
     // With no advertised entries, wait briefly for the deferred work to finish.
     requestQueuedMessage(message.messageCount == 0 ?
                          kQueuedMessagePollInterval : kPacketSpacing);

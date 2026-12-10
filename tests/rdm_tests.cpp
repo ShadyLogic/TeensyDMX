@@ -181,6 +181,17 @@ struct Completion {
   }
 };
 
+struct QueuedNotifications {
+  std::vector<rdm::Message> messages;
+  std::vector<bool> replays;
+  static void received(const rdm::Message &message, bool queuedReplay,
+                       void *context) {
+    auto *notifications = static_cast<QueuedNotifications *>(context);
+    notifications->messages.push_back(message);
+    notifications->replays.push_back(queuedReplay);
+  }
+};
+
 void run(FakeTransport &transport, rdm::Controller &controller,
          size_t iterations = 1000, rdm::Responder *responder = nullptr) {
   for (size_t i = 0; i < iterations; ++i) {
@@ -449,6 +460,68 @@ void testQueuedResponseMatching() {
   CHECK(rdm::matchesResponse(request, response));
 }
 
+void testQueuedRequestValidation() {
+  FakeTransport transport;
+  rdm::Controller controller(transport, kController);
+  Completion completion;
+  const uint8_t advisory[] = {2, 2};
+  const uint8_t none = 0, reserved = 5, cleared = 0x12, invalid = 0xff;
+  const struct InvalidRead {
+    uint16_t subDevice;
+    const uint8_t *data;
+    size_t size;
+  } invalidReads[] = {
+    {37, advisory, 1}, {512, advisory, 1}, {513, advisory, 1},
+    {0xffff, advisory, 1}, {0, nullptr, 0}, {0, nullptr, 1},
+    {0, nullptr, 2}, {0, advisory, 0}, {0, advisory, 2},
+    {0, advisory, 232}, {0, &none, 1}, {0, &reserved, 1},
+    {0, &cleared, 1}, {0, &invalid, 1},
+  };
+  for (const auto &request : invalidReads) {
+    CHECK(!controller.get(kDevice, rdm::pid::kQueuedMessage, request.subDevice,
+                           Completion::completed, &completion,
+                           request.data, request.size));
+    CHECK(!controller.busy());
+  }
+  run(transport, controller);
+  CHECK(completion.calls == 0 && transport.sent.empty());
+
+  // Rejected calls leave every queue slot available. Valid selectors and
+  // caller-supplied fields must reach the wire unchanged.
+  uint8_t status = 1;
+  transport.onRequest = [&](const rdm::Message &request) {
+    CHECK(request.parameter == rdm::pid::kQueuedMessage);
+    CHECK(request.subDevice == 0 && request.dataLength == 1);
+    CHECK(request.data[0] == status);
+    transport.inject(reply(request));
+  };
+  for (size_t i = 0; i < rdm::Controller::kQueueSize; ++i) {
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &status, 1));
+  }
+  CHECK(!controller.get(kDevice, rdm::pid::kQueuedMessage, 0, nullptr,
+                         nullptr, &status, 1));
+  run(transport, controller, 2000);
+  CHECK(completion.calls == static_cast<int>(rdm::Controller::kQueueSize));
+  for (status = 2; status <= 4; ++status) {
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &status, 1));
+    run(transport, controller);
+    CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+  }
+
+  // PID-specific validation must not restrict other GET parameters/subdevices.
+  transport.onRequest = [&](const rdm::Message &request) {
+    CHECK(request.parameter == 0x8000 && request.subDevice == 37);
+    CHECK(request.dataLength == 2 && request.data[0] == 2 && request.data[1] == 2);
+    transport.inject(reply(request));
+  };
+  CHECK(controller.get(kDevice, 0x8000, 37, Completion::completed,
+                        &completion, advisory, sizeof(advisory)));
+  run(transport, controller);
+  CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+}
+
 void testDeferredSubdevices() {
   for (auto command : {rdm::CommandClass::kGet, rdm::CommandClass::kSet}) {
     FakeTransport transport;
@@ -499,6 +572,8 @@ void testUnrelatedQueuedResponses() {
     FakeTransport transport;
     rdm::Controller controller(transport, kController);
     Completion completion;
+    QueuedNotifications notifications;
+    controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
     int queuedRequests = 0;
     transport.onRequest = [&](const rdm::Message &request) {
       if (request.parameter != rdm::pid::kQueuedMessage) {
@@ -554,6 +629,11 @@ void testUnrelatedQueuedResponses() {
     CHECK(completion.result.response.commandClass == rdm::CommandClass::kGetResponse);
     CHECK(completion.result.nackReason == 0);
     CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+    CHECK(notifications.messages.size() == (entry == Entry::kEmptyStatus ? 0 : 1));
+    if (!notifications.messages.empty()) {
+      CHECK(!notifications.replays[0]);
+      CHECK(notifications.messages[0].source == kDevice);
+    }
   }
 
   // An explicit queue read returns the queued reply, including its subdevice.
@@ -574,6 +654,233 @@ void testUnrelatedQueuedResponses() {
   CHECK(completion.calls == 1);
   CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
   CHECK(completion.result.response.subDevice == 512);
+}
+
+void testQueuedNotifications() {
+  for (bool registered : {false, true}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    QueuedNotifications notifications;
+    std::vector<rdm::Message> expected;
+    if (registered) {
+      controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
+    }
+    int reads = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        transport.inject(timerReply(request));
+        return;
+      }
+      auto response = reply(request);
+      response.parameter = 0x8000;
+      response.dataLength = 1;
+      response.data[0] = 42;
+      if (++reads == 1) {
+        response.parameter = 0x8001;
+        response.subDevice = 7;
+        response.data[0] = 0xee;
+      } else if (reads == 2) {
+        response.parameter = 0x8002;
+        response.commandClass = rdm::CommandClass::kSetResponse;
+        response.dataLength = 0;  // A zero-length SET ACK is meaningful.
+      } else if (reads == 3 || reads == 4) {
+        response.parameter = rdm::pid::kStatusMessages;
+        response.dataLength = reads == 3 ? 9 : 0;
+        std::fill_n(response.data, response.dataLength, 0);
+        if (reads == 3) { response.data[2] = 3; }  // Warning status record.
+      }
+      response.messageCount = reads < 4 ? 1 : 0;
+      if (reads <= 3) { expected.push_back(response); }
+      transport.inject(response);
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0,
+                          Completion::completed, &completion));
+    run(transport, controller, 4000);
+    CHECK(reads == 5 && completion.calls == 1);
+    CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+    CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+    CHECK(completion.result.nackReason == 0 && !completion.result.queuedReplay);
+    CHECK(notifications.messages.size() == (registered ? 3 : 0));
+    for (size_t i = 0; i < notifications.messages.size(); ++i) {
+      uint8_t actualPacket[rdm::kMaxPacketSize], expectedPacket[rdm::kMaxPacketSize];
+      const size_t size = rdm::encode(expected[i], expectedPacket, sizeof(expectedPacket));
+      CHECK(rdm::encode(notifications.messages[i], actualPacket, sizeof(actualPacket)) == size);
+      CHECK(std::equal(expectedPacket, expectedPacket + size, actualPacket));
+      CHECK(!notifications.replays[i]);
+    }
+
+    // An explicit queue read owns its result and must not also notify.
+    const uint8_t status = 2;
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &status, 1));
+    run(transport, controller);
+    CHECK(reads == 6 && completion.calls == 2);
+    CHECK(notifications.messages.size() == (registered ? 3 : 0));
+  }
+}
+
+void testQueuedNotificationReentrancy() {
+  enum class Action { kClear, kReplace, kCancel };
+  for (auto action : {Action::kClear, Action::kReplace, Action::kCancel}) {
+    const bool cancel = action == Action::kCancel;
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion active, next;
+    QueuedNotifications replacement;
+    struct Context {
+      rdm::Controller *controller;
+      FakeTransport *transport;
+      Completion *active;
+      Completion *next;
+      QueuedNotifications *replacement;
+      bool cancel;
+      int notifications;
+    } context{&controller, &transport, &active, &next,
+              action == Action::kReplace ? &replacement : nullptr, cancel, 0};
+    controller.setQueuedMessageCallback(
+        [](const rdm::Message &message, bool replay, void *data) {
+          auto &context = *static_cast<Context *>(data);
+          CHECK(message.parameter == 0x8001 && !replay);
+          ++context.notifications;
+          if (context.cancel) { context.controller->cancel(context.active); }
+          CHECK(context.controller->get(kDevice, 0x8002, 0,
+                                         Completion::completed, context.next));
+          context.controller->setQueuedMessageCallback(
+              context.replacement != nullptr ? QueuedNotifications::received : nullptr,
+              context.replacement);
+          const size_t sent = context.transport->sent.size();
+          context.controller->poll();
+          CHECK(context.transport->sent.size() == sent);
+          CHECK(context.active->calls == (context.cancel ? 1 : 0));
+        }, &context);
+    int reads = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter == 0x8000) {
+        transport.inject(timerReply(request));
+        return;
+      }
+      auto response = reply(request);
+      response.dataLength = 1;
+      response.data[0] = 99;
+      if (request.parameter == rdm::pid::kQueuedMessage) {
+        ++reads;
+        response.parameter = reads == 1 ? 0x8001 : (reads == 2 ? 0x8003 : 0x8000);
+        response.messageCount = reads < 3 ? 1 : 0;
+        response.data[0] = 42;
+      }
+      transport.inject(response);
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0, Completion::completed, &active));
+    run(transport, controller, 4000);
+    CHECK(context.notifications == 1 && reads == (cancel ? 1 : 3));
+    CHECK(active.calls == 1 && next.calls == 1);
+    CHECK(active.result.status == (cancel ? rdm::Controller::Status::kCancelled :
+                                           rdm::Controller::Status::kSuccess));
+    CHECK(active.result.dataLength == (cancel ? 0 : 1));
+    CHECK(next.result.status == rdm::Controller::Status::kSuccess);
+    CHECK(next.result.dataLength == 1 && next.result.data[0] == 99);
+    CHECK(replacement.messages.size() == (action == Action::kReplace ? 1 : 0));
+    if (!replacement.messages.empty()) {
+      CHECK(replacement.messages[0].parameter == 0x8003 && !replacement.replays[0]);
+    }
+  }
+}
+
+void testQueuedNotificationBounds() {
+  for (bool deadline : {false, true}) {
+    FakeTransport transport;
+    transport.time = 0xfffff000;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    struct Context {
+      FakeTransport *transport;
+      bool deadline;
+      int calls;
+    } context{&transport, deadline, 0};
+    controller.setQueuedMessageCallback(
+        [](const rdm::Message &message, bool replay, void *data) {
+          auto &context = *static_cast<Context *>(data);
+          CHECK(message.parameter == 0x8001 && !replay);
+          ++context.calls;
+          if (context.deadline) { context.transport->advance(30000000); }
+        }, &context);
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        transport.inject(timerReply(request));
+      } else {
+        auto response = reply(request);
+        response.parameter = 0x8001;
+        response.messageCount = 255;
+        transport.inject(response);
+      }
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0, Completion::completed, &completion));
+    run(transport, controller, 10000);
+    CHECK(completion.calls == 1 && !controller.busy());
+    CHECK(context.calls == (deadline ? 1 : 64));
+    CHECK(transport.sent.size() == (deadline ? 2 : 65));
+    CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+    CHECK(completion.result.dataLength == 0 && !completion.result.queuedReplay);
+  }
+}
+
+void testQueuedNotificationValidation() {
+  enum class Invalid { kChecksum, kSource, kTransaction, kStatusLength,
+                       kStatusSubdevice, kStatusClass, kTimer, kNack, kOverflow };
+  for (auto invalid : {Invalid::kChecksum, Invalid::kSource, Invalid::kTransaction,
+                        Invalid::kStatusLength, Invalid::kStatusSubdevice,
+                        Invalid::kStatusClass, Invalid::kTimer, Invalid::kNack,
+                        Invalid::kOverflow}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    QueuedNotifications notifications;
+    controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
+    transport.onRequest = [&](const rdm::Message &request) {
+      if (request.parameter != rdm::pid::kQueuedMessage) {
+        transport.inject(timerReply(request));
+        return;
+      }
+      auto response = reply(request);
+      response.parameter = 0x8001;
+      switch (invalid) {
+        case Invalid::kChecksum:
+          break;
+        case Invalid::kSource:
+          response.source = kController;
+          break;
+        case Invalid::kTransaction:
+          ++response.transaction;
+          break;
+        case Invalid::kStatusLength:
+        case Invalid::kStatusSubdevice:
+        case Invalid::kStatusClass:
+          response.parameter = rdm::pid::kStatusMessages;
+          response.dataLength = invalid == Invalid::kStatusLength ? 8 : 9;
+          if (invalid == Invalid::kStatusSubdevice) { response.subDevice = 7; }
+          if (invalid == Invalid::kStatusClass) {
+            response.commandClass = rdm::CommandClass::kSetResponse;
+          }
+          break;
+        case Invalid::kTimer:
+        case Invalid::kNack:
+          response.portOrResponseType = invalid == Invalid::kTimer ? 1 : 2;
+          response.dataLength = 1;
+          break;
+        case Invalid::kOverflow:
+          response.portOrResponseType = 3;  // Empty overflow payload.
+          break;
+      }
+      transport.inject(response);
+      if (invalid == Invalid::kChecksum) { transport.corruptReply(); }
+    };
+    CHECK(controller.get(kDevice, 0x8000, 0, Completion::completed, &completion));
+    run(transport, controller, 3000);
+    CHECK(completion.calls == 1 && transport.sent.size() == 4);
+    CHECK(completion.result.status == rdm::Controller::Status::kInvalidResponse);
+    CHECK(completion.result.dataLength == 0 && notifications.messages.empty());
+  }
 }
 
 void testQueuedResponseLimits() {
@@ -799,6 +1106,8 @@ void testQueuedRecoveryCache() {
       FakeTransport transport;
       rdm::Controller controller(transport, kController);
       Completion completion;
+      QueuedNotifications notifications;
+      controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
       int advances = 0, replays = 0, sets = 0;
       transport.onRequest = [&](const rdm::Message &request) {
         if (request.parameter != rdm::pid::kQueuedMessage) {
@@ -840,6 +1149,9 @@ void testQueuedRecoveryCache() {
       run(transport, controller, 4000);
       CHECK(completion.calls == 1 && replays == 1);
       CHECK(sets == (deferred ? 1 : 0));
+      CHECK(notifications.messages.size() ==
+            (deferred && cache == Cache::kOtherOperation ? 1 : 0));
+      if (!notifications.messages.empty()) { CHECK(notifications.replays[0]); }
       if (deferred && cache != Cache::kSameOperation) {
         CHECK(advances == 2);
         CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
@@ -949,6 +1261,8 @@ void testQueuedRecoveryLimits() {
   FakeTransport transport;
   rdm::Controller controller(transport, kController);
   Completion completion;
+  QueuedNotifications notifications;
+  controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
   int advances = 0, replays = 0;
   transport.onRequest = [&](const rdm::Message &request) {
     if (request.parameter != rdm::pid::kQueuedMessage) {
@@ -970,6 +1284,9 @@ void testQueuedRecoveryLimits() {
   CHECK(advances == 32 && replays == 32 && transport.sent.size() == 65);
   CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
   CHECK(!completion.result.queuedReplay && completion.result.dataLength == 0);
+  CHECK(notifications.messages.size() == 32);
+  CHECK(std::all_of(notifications.replays.begin(), notifications.replays.end(),
+                     [](bool replay) { return replay; }));
 }
 
 void testQueuedRecoveryResponder() {
@@ -1626,8 +1943,13 @@ int main(int argc, char **argv) {
       {"overflow", testOverflow},
       {"deferred-responder", testDeferredResponder},
       {"queued-matching", testQueuedResponseMatching},
+      {"queued-request-validation", testQueuedRequestValidation},
       {"deferred-subdevices", testDeferredSubdevices},
       {"unrelated-queued", testUnrelatedQueuedResponses},
+      {"queued-notifications", testQueuedNotifications},
+      {"queued-notification-reentrancy", testQueuedNotificationReentrancy},
+      {"queued-notification-bounds", testQueuedNotificationBounds},
+      {"queued-notification-validation", testQueuedNotificationValidation},
       {"queued-limits", testQueuedResponseLimits},
       {"queued-failures", testQueuedResponseFailures},
       {"queued-cancellation", testQueuedResponseCancellation},

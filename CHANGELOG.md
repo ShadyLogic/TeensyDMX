@@ -9,6 +9,11 @@ and this project adheres to
 ## [Unreleased]
 
 ### Added
+* Added `Controller::setQueuedMessageCallback` for unrelated queued RDM replies
+  consumed during deferred operations. Foreground notifications include the
+  decoded message and replay flag, suppress empty status ACKs, and allow safe
+  cancellation, enqueueing, and callback replacement. See
+  [#10](https://github.com/ShadyLogic/TeensyDMX/issues/10).
 * Added the `rdm` packet codec, asynchronous controller queue, bounded UID
   discovery, root-device responder, and bidirectional Teensy UART transport.
   Includes DMX scheduling/reception, deferred application PID handlers,
@@ -39,6 +44,10 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Reject explicit RDM `GET:QUEUED_MESSAGE` requests before enqueue unless they
+  target the root device and contain exactly one supported selector byte.
+  Invalid requests leave queue capacity and completion callbacks untouched.
+  See [#13](https://github.com/ShadyLogic/TeensyDMX/issues/13).
 * Recover lost or invalid RDM queue replies with up to two
   `STATUS_GET_LAST_MESSAGE` reads instead of advancing the queue again.
   Recovered results expose `queuedReplay` and `kUncertainResponse` because the
