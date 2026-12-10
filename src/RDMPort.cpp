@@ -57,10 +57,21 @@ bool TeensyPort::transmitting() const { return state_ != State::kIdle; }
 
 void TeensyPort::arm(uint32_t delay) {
   if (!timer_.restart(std::max(uint32_t{1}, delay))) {
+    fail();
+  }
+}
+
+void TeensyPort::fail() {
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
     fault_ = true;
+    receiver_.receiveHandler_->abortTX();
     receiver_.receiveHandler_->setTXInvert(false);
     receiver_.setTXNotRX(false);
     receiver_.receiveHandler_->setRXEnabled(true);
+    rxSize_ = 0;
+    ready_ = false;
+    inFrame_ = false;
+    receivingDMX_ = false;
     state_ = State::kIdle;
   }
 }
@@ -91,6 +102,9 @@ void TeensyPort::startTransmit() {
 }
 
 void TeensyPort::timerExpired() {
+  if (!healthy()) {
+    return;
+  }
   switch (state_) {
     case State::kResponseDelay:
       startTransmit();
@@ -120,6 +134,11 @@ void TeensyPort::timerExpired() {
         receiver_.receiveHandler_->startTX(tx_, txSize_);
       }
       break;
+    case State::kData:
+      // TC normally parks the timer after the last stop bit. If it never
+      // arrives, stop the UART and release the bus rather than driving forever.
+      fail();
+      break;
     case State::kIdle:
       if (discovery_ && rxSize_ > 0 && !ready_) {
         packetComplete(micros());
@@ -134,6 +153,9 @@ void TeensyPort::timerExpired() {
 }
 
 void TeensyPort::transmitComplete() {
+  if (!healthy() || state_ != State::kData) {
+    return;  // Ignore a completion left pending after an abort or shutdown.
+  }
   // The UART TC flag guarantees that the final stop bit has left the pin.
   transmitEnd_ = micros();
   receiver_.setTXNotRX(false);
@@ -213,7 +235,7 @@ void TeensyPort::setRequestHandler(RequestHandler handler, void *context) {
 }
 
 void TeensyPort::receiveBreak(uint32_t time) {
-  if (!began_ || transmitting()) {
+  if (!healthy() || transmitting()) {
     return;
   }
   if (discovery_) {
@@ -231,7 +253,7 @@ void TeensyPort::receiveBreak(uint32_t time) {
 }
 
 void TeensyPort::receiveError() {
-  if (began_ && !transmitting()) {
+  if (healthy() && !transmitting()) {
     error_ = true;
     if (!discovery_ && !ready_) {
       rxSize_ = 0;
@@ -242,14 +264,14 @@ void TeensyPort::receiveError() {
 }
 
 void TeensyPort::receiveIdle(uint32_t time) {
-  if (began_ && discovery_ && !transmitting() && rxSize_ > 0 && !ready_ &&
+  if (healthy() && discovery_ && !transmitting() && rxSize_ > 0 && !ready_ &&
       time - lastByteTime_ >= 2100) {
     packetComplete(time);
   }
 }
 
 void TeensyPort::receiveByte(uint8_t value, uint32_t time) {
-  if (!began_ || transmitting()) {
+  if (!healthy() || transmitting()) {
     return;
   }
   if (receivingDMX_) {

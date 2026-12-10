@@ -179,6 +179,15 @@ void LPUARTReceiveHandler::startTX(const uint8_t *data, int size) const {
   port_->CTRL = (port_->CTRL & ~LPUART_CTRL_TCIE) | LPUART_CTRL_TIE;
 }
 
+void LPUARTReceiveHandler::abortTX() const {
+  port_->CTRL &= ~(LPUART_CTRL_TIE | LPUART_CTRL_TCIE | LPUART_CTRL_TE);
+#if defined(__IMXRT1062__) || defined(__IMXRT1052__)
+  port_->FIFO |= LPUART_FIFO_TXFLUSH;
+#endif  // __IMXRT1062__ || __IMXRT1052__
+  txData_ = nullptr;
+  txRemaining_ = 0;
+}
+
 void LPUARTReceiveHandler::setTXInvert(bool invert) const {
   if (invert) {
     port_->CTRL |= LPUART_CTRL_TXINV;

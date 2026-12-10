@@ -48,6 +48,7 @@ class TeensyPort final : public Transport {
   enum class State { kIdle, kResponseDelay, kDriverSettle, kBreak, kMAB, kData };
   void timerExpired();
   void arm(uint32_t delay);
+  void fail();
   void startTransmit();
   void transmitComplete();
   void receiveByte(uint8_t value, uint32_t endTime);

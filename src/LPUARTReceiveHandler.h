@@ -51,6 +51,7 @@ class LPUARTReceiveHandler final : public ReceiveHandler {
   void txData(const uint8_t *b, int len) const override;
   void txBreak(uint32_t breakTime, uint32_t mabTime) const override;
   void startTX(const uint8_t *data, int size) const override;
+  void abortTX() const override;
   void setTXInvert(bool invert) const override;
   void setRXEnabled(bool enabled) const override;
 

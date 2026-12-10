@@ -52,6 +52,10 @@ class ReceiveHandler {
   // Nonblocking transmission used by the bidirectional RDM port. The caller
   // owns the buffer until Receiver::transmitComplete() is called from the ISR.
   virtual void startTX(const uint8_t *data, int size) const = 0;
+  // Stops asynchronous TX without waiting for the UART. Disables TX interrupts
+  // and the transmitter, discards queued bytes, and invalidates the TX buffer.
+  // The UART must be restarted before sending another packet.
+  virtual void abortTX() const = 0;
   virtual void setTXInvert(bool invert) const = 0;
   virtual void setRXEnabled(bool enabled) const = 0;
 

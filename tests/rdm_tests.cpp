@@ -105,6 +105,12 @@ class FakeTransport final : public rdm::Transport {
     receiveStart_ = transmitEnd_ + 176;
     receiveDue_ = receiveStart_ + size*44;
   }
+  void injectCollision() {
+    incoming_.clear();
+    collision_ = true;
+    receiveStart_ = transmitEnd_ + 176;
+    receiveDue_ = transmitEnd_ + 200;
+  }
   void delayCompletion(uint32_t delay) { receiveDue_ += delay; }
   void advance(uint32_t elapsed = 100) {
     time += elapsed;
@@ -525,6 +531,203 @@ void testPortTransmit() {
   CHECK(!port.begin(directionChanged));
 }
 
+void testTransmitWatchdog() {
+  using qindesign::teensydmx::Receiver;
+  HardwareSerial serial;
+  rdm::TeensyPort port(serial);
+  testMicros = 0;
+  CHECK(port.begin(directionChanged));
+  rdm::Controller controller(port, kController);
+  Completion completion;
+  CHECK(controller.get(kDevice, rdm::pid::kDeviceInfo, 0,
+                        Completion::completed, &completion));
+  controller.poll();
+  auto &timer = Receiver::timer(port);
+  auto &uart = Receiver::handler(port);
+  timer.fire();  // Driver settle
+  timer.fire();  // BREAK
+  timer.fire();  // MAB: data starts, but TC will never arrive.
+  CHECK(uart.writes == 1 && uart.txInterrupts && !uart.receiving);
+  CHECK(port.healthy() && port.transmitting() && testDirection);
+  controller.poll();
+  CHECK(completion.calls == 0);
+  const uint32_t previousTransmitEnd = port.lastTransmitEnd();
+  timer.fire();  // TX watchdog
+  CHECK(!port.healthy() && !port.transmitting());
+  CHECK(!testDirection && uart.receiving && !uart.invert);
+  CHECK(uart.aborts == 1 && !uart.txInterrupts && !uart.transmitterEnabled);
+  CHECK(uart.data.empty());
+  controller.poll();
+  CHECK(completion.calls == 1);
+  CHECK(completion.result.status == rdm::Controller::Status::kTransportError);
+
+  // A stale completion or another watchdog tick must not revive the port.
+  testMicros += 100;
+  Receiver::complete(port);
+  timer.fire();
+  controller.poll();
+  CHECK(completion.calls == 1 && uart.aborts == 1);
+  CHECK(port.lastTransmitEnd() == previousTransmitEnd);
+  CHECK(!port.healthy() && !port.transmitting() && !testDirection);
+  uint8_t packet[] = {0xcc, 1, 24};
+  CHECK(!port.send(packet, sizeof(packet), false));
+
+  // An explicit restart restores TX. Ignore any old completion during setup.
+  port.end();
+  CHECK(port.begin(directionChanged));
+  CHECK(uart.transmitterEnabled && port.healthy());
+  CHECK(port.send(packet, sizeof(packet), false));
+  Receiver::complete(port);
+  CHECK(port.transmitting() && testDirection);
+  timer.fire();  // No BREAK: go directly to data.
+  CHECK(uart.writes == 2);
+  testMicros += sizeof(packet)*44;
+  Receiver::complete(port);
+  CHECK(port.healthy() && !port.transmitting() && !testDirection);
+}
+
+void primeDMXRefresh(FakeTransport &transport, rdm::Controller &controller,
+                     uint32_t start) {
+  // Give the scheduler a real previous refresh timestamp so DMX is overdue
+  // even when the upcoming discovery window crosses micros() zero.
+  transport.time = start - 30000;
+  const uint8_t frame[] = {0, 128};
+  CHECK(controller.setDMX(frame, sizeof(frame)));
+  controller.poll();
+  CHECK(transport.transmitting());
+  transport.advance(1000);
+  controller.poll();
+  CHECK(!transport.transmitting());
+  CHECK(controller.setDMX(nullptr, 0));
+  transport.sent.clear();
+  transport.sentAt.clear();
+  transport.time = start;
+}
+
+void testDiscoveryReservation() {
+  // Check both following traffic types, both sides of micros() wrap, and
+  // early success, early collision, silence, and a delayed foreground poll.
+  for (bool dmx : {false, true}) {
+    for (uint32_t start : {uint32_t{100000}, uint32_t{0xfffff448}}) {
+      for (int response = 0; response < 4; ++response) {
+        FakeTransport transport;
+        transport.time = start;
+        rdm::Controller controller(transport, kController);
+        Completion completion;
+        if (dmx) {
+          primeDMXRefresh(transport, controller, start);
+        }
+        transport.onRequest = [&](const rdm::Message &request) {
+          if (request.parameter != rdm::pid::kDiscUniqueBranch) {
+            return;
+          }
+          if (response == 1) {
+            transport.injectCollision();
+          } else if (response != 2) {
+            transport.injectDiscovery(kDevice);
+          }
+        };
+        uint8_t range[12]{};
+        rdm::UID::broadcast().write(range + 6);
+        CHECK(controller.discoveryCommand(rdm::UID::broadcast(),
+              rdm::pid::kDiscUniqueBranch, range, sizeof(range),
+              Completion::completed, &completion));
+        controller.poll();
+        CHECK(transport.sent.size() == 1 && transport.transmitting());
+        while (transport.transmitting()) {
+          transport.advance();
+          controller.poll();
+        }
+        const uint32_t requestEnd = transport.lastTransmitEnd();
+        if (response == 3) {
+          transport.advance(6000);  // Preserve the guard after a late poll.
+        }
+        for (int i = 0; i < 100 && completion.calls == 0; ++i) {
+          controller.poll();
+          if (completion.calls == 0) {
+            transport.advance();
+          }
+        }
+        CHECK(completion.calls == 1);
+        CHECK(completion.result.status == (response == 1 ?
+            rdm::Controller::Status::kCollision : response == 2 ?
+            rdm::Controller::Status::kTimeout :
+            rdm::Controller::Status::kSuccess));
+        const uint32_t completedAt = transport.time;
+
+        // A later responder may still occupy the original discovery window.
+        // Receiving its bytes is not a reason to relinquish the reservation.
+        transport.injectDiscovery(rdm::UID(0x6789, 1));
+        transport.delayCompletion(4300);
+        controller.cancel(&completion);  // Completed requests remain completed.
+        if (dmx) {
+          const uint8_t frame[] = {0, 128};
+          CHECK(controller.setDMX(frame, sizeof(frame)));
+        } else {
+          CHECK(controller.get(kDevice, rdm::pid::kDeviceInfo, 0, nullptr));
+        }
+        uint32_t earliest = requestEnd + 5800;
+        const uint32_t guard = completedAt + 3000;
+        if (static_cast<int32_t>(guard - earliest) > 0) {
+          earliest = guard;
+        }
+        transport.time = earliest - 1;
+        controller.poll();
+        CHECK(transport.sent.size() == 1);
+        transport.advance(1);
+        controller.poll();
+        CHECK(transport.sent.size() == 2 && transport.sentAt.back() == earliest);
+        CHECK((transport.sent.back()[0] == 0) == dmx);
+        CHECK(completion.calls == 1);
+      }
+    }
+  }
+
+  // Cancellation before TC must retain the reservation once EOP is known.
+  for (bool dmx : {false, true}) {
+    for (bool duringTX : {false, true}) {
+      FakeTransport transport;
+      transport.time = 0xfffff448;
+      rdm::Controller controller(transport, kController);
+      Completion completion;
+      if (dmx) {
+        primeDMXRefresh(transport, controller, transport.time);
+      }
+      uint8_t range[12]{};
+      rdm::UID::broadcast().write(range + 6);
+      CHECK(controller.discoveryCommand(rdm::UID::broadcast(),
+            rdm::pid::kDiscUniqueBranch, range, sizeof(range),
+            Completion::completed, &completion));
+      controller.poll();
+      transport.advance(duringTX ? 100 : 2000);
+      controller.cancel(&completion);
+      CHECK(completion.calls == 1 &&
+            completion.result.status == rdm::Controller::Status::kCancelled);
+      if (dmx) {
+        const uint8_t frame[] = {0, 128};
+        CHECK(controller.setDMX(frame, sizeof(frame)));
+      } else {
+        CHECK(controller.get(kDevice, rdm::pid::kDeviceInfo, 0, nullptr));
+      }
+      while (transport.transmitting()) {
+        transport.advance();
+        controller.poll();
+      }
+      const uint32_t requestEnd = transport.lastTransmitEnd();
+      transport.time = requestEnd + 5799;
+      controller.poll();
+      CHECK(transport.sent.size() == 1);
+      for (int i = 0; i < 500 && transport.sent.size() == 1; ++i) {
+        transport.advance();
+        controller.poll();
+      }
+      CHECK(transport.sent.size() == 2);
+      CHECK(transport.sentAt.back() - requestEnd >= 5800);
+      CHECK(completion.calls == 1);
+    }
+  }
+}
+
 void feedPacket(rdm::TeensyPort &port, const uint8_t *packet, size_t size,
                 uint32_t start, bool withBreak = true) {
   using qindesign::teensydmx::Receiver;
@@ -641,23 +844,39 @@ void testBrokenDiscovery() {
   CHECK(calls == 1 && !discovery.busy());
 }
 
-int main() {
+int main(int argc, char **argv) {
   try {
-    testCodec();
-    testDiscoveryCodec();
-    testGetSetAndNack();
-    testRetriesAndBroadcast();
-    testValidationAndWrap();
-    testOverflow();
-    testDeferredResponder();
-    testQueueAndCancellation();
-    testDMXScheduling();
-    testDiscovery();
-    testPortTransmit();
-    testPortReceive();
-    testPortResponder();
-    testBrokenDiscovery();
-    std::cout << "All RDM tests passed (14 groups).\n";
+    const struct Test {
+      const char *name;
+      void (*run)();
+    } tests[] = {
+      {"codec", testCodec},
+      {"discovery-codec", testDiscoveryCodec},
+      {"get-set-nack", testGetSetAndNack},
+      {"retries-broadcast", testRetriesAndBroadcast},
+      {"validation-wrap", testValidationAndWrap},
+      {"overflow", testOverflow},
+      {"deferred-responder", testDeferredResponder},
+      {"queue-cancellation", testQueueAndCancellation},
+      {"dmx-scheduling", testDMXScheduling},
+      {"discovery", testDiscovery},
+      {"port-transmit", testPortTransmit},
+      {"port-receive", testPortReceive},
+      {"port-responder", testPortResponder},
+      {"broken-discovery", testBrokenDiscovery},
+      {"tx-watchdog", testTransmitWatchdog},
+      {"discovery-window", testDiscoveryReservation},
+    };
+    CHECK(argc <= 2);
+    size_t count = 0;
+    for (const auto &test : tests) {
+      if (argc == 1 || std::strcmp(argv[1], test.name) == 0) {
+        test.run();
+        ++count;
+      }
+    }
+    CHECK(count > 0);
+    std::cout << "All RDM tests passed (" << count << " groups).\n";
     return 0;
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

@@ -275,6 +275,17 @@ void UARTReceiveHandler::startTX(const uint8_t *data, int size) const {
   port_->C2 = (port_->C2 & ~UART_C2_TCIE) | UART_C2_TIE;
 }
 
+void UARTReceiveHandler::abortTX() const {
+  port_->C2 &= ~(UART_C2_TIE | UART_C2_TCIE | UART_C2_TE);
+#if defined(KINETISK)
+  if (txFIFOSize_ > 1) {
+    port_->CFIFO = UART_CFIFO_TXFLUSH;
+  }
+#endif  // KINETISK
+  txData_ = nullptr;
+  txRemaining_ = 0;
+}
+
 void UARTReceiveHandler::setTXInvert(bool invert) const {
   if (invert) {
     port_->C3 |= UART_C3_TXINV;

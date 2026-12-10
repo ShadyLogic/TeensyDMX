@@ -40,6 +40,13 @@ One PIT timer is reserved by `begin()` and released by `end()`. Startup fails
 if no timer is available. Both existing timer backends are supported. The UART
 remains configured throughout transactions; direction changes do not restart it.
 
+If UART transmit completion is lost, a one-second watchdog disables TX
+interrupts and the transmitter, discards pending TX data, releases the driver,
+and restores RX. The port remains unhealthy and ignores stale completions;
+`Controller::poll()` reports `kTransportError`. Recover explicitly with
+`port.end()` followed by `port.begin(directionCallback)` after handling the
+fault. Timer failures use the same recovery path.
+
 ## Controller
 
 See [RDMController](../examples/RDMController/RDMController.ino) for a complete
@@ -95,7 +102,11 @@ The controller accepts response starts within 2.8ms of the request end, with
 100us additional detection allowance before declaring silence. Normal packet
 completion is bounded at 35ms, allowing maximum-length packets with inter-slot
 gaps. Discovery collection is bounded at 5.8ms. Subsequent controller packets
-have a conservative 3ms guard interval. These are implementation limits; hardware
+have a conservative 3ms guard interval. Every transmitted discovery-branch
+request also reserves the bus until at least 5.8ms after its final stop bit,
+even if a UID or collision is reported earlier. Both DMX and RDM honor the later
+of that reservation and the existing guard. Cancellation preserves outstanding
+response reservations. These are implementation limits; hardware
 validation against the intended E1.20 revision is still required.
 
 `setDMX()` copies a frame, including its zero start code, into a separate buffer.
@@ -219,7 +230,10 @@ The tests include known discovery bytes, codec corruption, maximum lengths,
 response matching, GET retries, SET behavior, broadcasts, NACKs, queued SET
 results, overflow aggregation, queue pressure, cancellation, timer rollover,
 DMX scheduling, collision discovery, port state transitions, and responder
-turnaround. UART and timer stubs exercise the port logic but do not emulate
+turnaround. Regression tests cover missing transmit completion, stale completion
+callbacks, restart after a fault, and discovery reservations with early replies,
+collisions, silence, cancellation, delayed polling, and clock rollover. UART and
+timer stubs exercise the port logic but do not emulate
 register behavior, interrupt latency, or analog collisions.
 
 Before deploying, measure BREAK/MAB and driver turnaround with a scope or logic

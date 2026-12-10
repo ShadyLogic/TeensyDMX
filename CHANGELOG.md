@@ -39,6 +39,14 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Recover the RDM port when its UART transmit-complete interrupt is lost.
+  The watchdog aborts TX, releases the bus, restores RX, and reports an unhealthy
+  transport. Stale completions are ignored until an explicit restart. See
+  [#4](https://github.com/ShadyLogic/TeensyDMX/issues/4).
+* Preserve the full 5.8ms discovery bus reservation after early UID decoding or
+  collision detection, while retaining any longer packet guard. Applies to both
+  subsequent DMX and RDM traffic, including cancellation and clock rollover. See
+  [#1](https://github.com/ShadyLogic/TeensyDMX/issues/1).
 * Allow 2% smaller character time when determining a bad break. This fixes a
   problem where packets with a slightly faster, but within allowed tolerance,
   baud rate were being discarded.

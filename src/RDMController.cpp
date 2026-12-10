@@ -112,6 +112,9 @@ void Controller::finish(Status status) {
   // wire. Reserve its remaining response window before resuming bus output.
   const bool waitForCancelledResponse = status == Status::kCancelled &&
       (state_ == State::kTransmitting || state_ == State::kWaiting);
+  const bool reserveDiscoveryWindow = discoveryBranch() &&
+      (state_ == State::kTransmitting || state_ == State::kWaiting) &&
+      !transport_.transmitting();
   result_.status = status;
   Callback callback = active_.callback;
   void *context = active_.context;
@@ -121,6 +124,15 @@ void Controller::finish(Status status) {
   transport_.listenForDiscovery(false);
   notBefore_ = transport_.now() + kPacketSpacing +
                (waitForCancelledResponse ? kResponseTimeout : 0);
+  if (reserveDiscoveryWindow) {
+    // An early UID or collision does not rule out later responder activity.
+    // E1.20 Table 3-2 reserves 5.8ms from discovery request EOP to the next
+    // controller packet, including turnaround. Preserve any longer guard.
+    const uint32_t deadline = transport_.lastTransmitEnd() + kDiscoveryTimeout;
+    if (!reached(notBefore_, deadline)) {
+      notBefore_ = deadline;
+    }
+  }
   guard_ = true;
   if (callback != nullptr) {
     callback(result_, context);

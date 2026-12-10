@@ -41,14 +41,24 @@ class ReceiveHandler {
  public:
   bool invert = false;
   bool receiving = true;
+  bool transmitterEnabled = true;
+  bool txInterrupts = false;
   int writes = 0;
+  int aborts = 0;
   std::vector<uint8_t> data;
   int priority() const { return 128; }
   void setTXInvert(bool value) { invert = value; }
   void setRXEnabled(bool value) { receiving = value; }
   void startTX(const uint8_t *bytes, size_t size) {
+    txInterrupts = true;
     data.assign(bytes, bytes + size);
     ++writes;
+  }
+  void abortTX() {
+    txInterrupts = false;
+    transmitterEnabled = false;
+    data.clear();
+    ++aborts;
   }
 };
 
@@ -57,7 +67,10 @@ class Receiver {
   explicit Receiver(HardwareSerial &) {}
   int serialNumber() const { return 1; }
   void setSetTXNotRXFunc(void (*direction)(bool)) { direction_ = direction; }
-  void begin() { setTXNotRX(false); }
+  void begin() {
+    handler_.transmitterEnabled = true;
+    setTXNotRX(false);
+  }
   void end() {}
   void setTXNotRX(bool value) { direction_(value); }
   rdm::TeensyPort *rdmPort_ = nullptr;
