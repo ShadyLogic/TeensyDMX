@@ -1158,7 +1158,9 @@ void testQueuedRecoveryCache() {
         CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
       } else if (cache == Cache::kEmpty) {
         CHECK(advances == 1);
-        CHECK(completion.result.status == rdm::Controller::Status::kTimeout);
+        CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+        CHECK(completion.result.queuedReplay);
+        CHECK(completion.result.response.parameter == rdm::pid::kStatusMessages);
         CHECK(completion.result.dataLength == 0);
       } else {
         CHECK(advances == 1);
@@ -1368,6 +1370,136 @@ void testQueuedRecoveryResponseTypes() {
         CHECK(!completion.result.queuedReplay);
       }
     }
+  }
+}
+
+void testQueuedTimerSelectors() {
+  for (uint8_t selector = 1; selector <= 4; ++selector) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    Completion completion;
+    int reads = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      CHECK(request.parameter == rdm::pid::kQueuedMessage);
+      CHECK(request.subDevice == 0 && request.dataLength == 1);
+      CHECK(request.data[0] == selector);
+      if (++reads == 1) {
+        transport.inject(timerReply(request));
+      } else {
+        auto response = reply(request);
+        response.parameter = 0x8000;
+        response.dataLength = 1;
+        response.data[0] = 42;
+        transport.inject(response);
+      }
+    };
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &selector, 1));
+    run(transport, controller, 3000);
+    CHECK(completion.calls == 1);
+    if (selector == 1) {
+      CHECK(reads == 1);
+      CHECK(completion.result.status == rdm::Controller::Status::kInvalidResponse);
+      CHECK(completion.result.response.portOrResponseType == 1);
+    } else {
+      CHECK(reads == 2);
+      CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+      CHECK(completion.result.dataLength == 1 && completion.result.data[0] == 42);
+    }
+  }
+
+  // A lost advancing request can leave an old timer in the replay cache.
+  // A cached timer must never authorize a new advancing read or resend a SET.
+  for (bool deferred : {false, true}) {
+    for (bool unrelated : {false, true}) {
+      FakeTransport transport;
+      rdm::Controller controller(transport, kController);
+      Completion completion;
+      QueuedNotifications notifications;
+      controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
+      int reads = 0, sets = 0;
+      transport.onRequest = [&](const rdm::Message &request) {
+        if (request.parameter != rdm::pid::kQueuedMessage) {
+          ++sets;
+          transport.inject(timerReply(request));
+          return;
+        }
+        if (++reads == 1) { return; }
+        CHECK(reads == 2 && request.data[0] == 1 && request.subDevice == 0);
+        auto response = timerReply(request, 1);
+        if (unrelated) { response.parameter = 0x8001; }
+        transport.inject(response);
+      };
+      const uint8_t selector = 4;
+      if (deferred) {
+        CHECK(controller.set(kDevice, 0x8000, 0, nullptr, 0,
+                              Completion::completed, &completion));
+      } else {
+        CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                              Completion::completed, &completion, &selector, 1));
+      }
+      run(transport, controller, 4000);
+      CHECK(completion.calls == 1 && reads == 2 && sets == (deferred ? 1 : 0));
+      CHECK(completion.result.status == rdm::Controller::Status::kInvalidResponse);
+      CHECK(completion.result.dataLength == 0);
+      CHECK(notifications.messages.size() == (deferred && unrelated ? 1 : 0));
+      if (!notifications.messages.empty()) { CHECK(notifications.replays[0]); }
+    }
+  }
+}
+
+void testEmptyQueuedReplay() {
+  // The real responder emits identical empty status replies for a cached
+  // empty entry and for an unavailable cache. Both must expose uncertainty.
+  for (bool cached : {false, true}) {
+    FakeTransport transport;
+    rdm::Controller controller(transport, kController);
+    rdm::Responder responder(deviceInfo());
+    CHECK(responder.begin());
+    Completion completion;
+    QueuedNotifications notifications;
+    controller.setQueuedMessageCallback(QueuedNotifications::received, &notifications);
+    int reads = 0;
+    transport.onRequest = [&](const rdm::Message &request) {
+      CHECK(request.subDevice == 0 && request.dataLength == 1);
+      ++reads;
+      if (reads == 1 && !cached) { return; }  // Lost request: cache is unavailable.
+      uint8_t incoming[rdm::kMaxPacketSize], outgoing[rdm::kMaxPacketSize];
+      const size_t size = rdm::encode(request, incoming, sizeof(incoming));
+      bool withBreak = true;
+      const size_t responseSize = responder.process(incoming, size, outgoing,
+                                                    sizeof(outgoing), &withBreak);
+      CHECK(responseSize > 0 && withBreak);
+      rdm::Message response;
+      CHECK(rdm::decode(outgoing, responseSize, &response));
+      CHECK(response.parameter == rdm::pid::kStatusMessages && response.dataLength == 0);
+      if (reads == 1) { return; }  // Lost reply: empty entry is now cached.
+      CHECK(request.data[0] == 1);
+      transport.inject(response);
+    };
+    uint8_t selector = 2;
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &selector, 1));
+    run(transport, controller, 3000);
+    CHECK(completion.calls == 1 && reads == 2);
+    CHECK(completion.result.status == rdm::Controller::Status::kUncertainResponse);
+    CHECK(completion.result.queuedReplay && completion.result.dataLength == 0);
+    CHECK(completion.result.response.parameter == rdm::pid::kStatusMessages);
+    CHECK(completion.result.response.source == kDevice);
+    CHECK(completion.result.response.destination == kController);
+    CHECK(completion.result.response.portOrResponseType == 0);
+    CHECK(notifications.messages.empty());
+
+    // A timely intentional snapshot remains a successful snapshot read.
+    selector = 1;
+    CHECK(controller.get(kDevice, rdm::pid::kQueuedMessage, 0,
+                          Completion::completed, &completion, &selector, 1));
+    run(transport, controller);
+    CHECK(completion.calls == 2 && reads == 3);
+    CHECK(completion.result.status == rdm::Controller::Status::kSuccess);
+    CHECK(!completion.result.queuedReplay);
+    CHECK(completion.result.response.parameter == rdm::pid::kStatusMessages);
+    CHECK(completion.result.dataLength == 0 && notifications.messages.empty());
   }
 }
 
@@ -1689,6 +1821,195 @@ void primeDMXRefresh(FakeTransport &transport, rdm::Controller &controller,
   transport.time = start;
 }
 
+void testContinuationBusGuard() {
+  enum class Reply { kTimer, kOverflow, kUnrelated };
+  for (auto replyType : {Reply::kTimer, Reply::kOverflow, Reply::kUnrelated}) {
+    for (bool dmx : {false, true}) {
+      for (bool delayed : {false, true}) {
+        for (uint32_t start : {uint32_t{100000}, uint32_t{0xfffff000}}) {
+          FakeTransport transport;
+          transport.time = start;
+          rdm::Controller controller(transport, kController);
+          if (dmx) { primeDMXRefresh(transport, controller, start); }
+          int requests = 0;
+          const int target = replyType == Reply::kUnrelated ? 2 : 1;
+          transport.onRequest = [&](const rdm::Message &request) {
+            ++requests;
+            if (replyType == Reply::kTimer ||
+                (replyType == Reply::kUnrelated && requests == 1)) {
+              transport.inject(timerReply(request, replyType == Reply::kTimer ? 1 : 0));
+            } else {
+              auto response = reply(request);
+              response.parameter = replyType == Reply::kUnrelated ? 0x8001 : 0x8000;
+              response.messageCount = 1;
+              response.portOrResponseType = replyType == Reply::kOverflow ? 3 : 0;
+              response.dataLength = 1;
+              transport.inject(response);
+            }
+          };
+          CHECK(controller.get(kDevice, 0x8000, 0, nullptr));
+          for (int i = 0; i < 1000 && requests < target; ++i) {
+            transport.advance();
+            controller.poll();
+          }
+          CHECK(requests == target);
+          const uint32_t responseEnd = transport.lastReceiveEnd();
+          transport.time = responseEnd + (delayed ? 4000 : 0);
+          controller.poll();  // Completed response schedules a continuation.
+          const uint32_t processedAt = transport.time;
+          const size_t before = transport.sent.size();
+          const uint8_t frame[] = {0, 128};
+          if (dmx) { CHECK(controller.setDMX(frame, sizeof(frame))); }
+          if (!delayed) {
+            transport.time = responseEnd + 2999;
+            controller.poll();
+            CHECK(transport.sent.size() == before);
+            transport.advance(1);
+          }
+          for (int i = 0; i < 2000 && transport.sent.size() == before; ++i) {
+            controller.poll();
+            if (transport.sent.size() == before) { transport.advance(); }
+          }
+          CHECK(transport.sent.size() == before + 1);
+          CHECK(transport.sentAt.back() - responseEnd >= 3000);
+          CHECK((transport.sent.back()[0] == 0) == dmx);
+          if (dmx) {
+            // The bus guard does not reserve the whole 100ms ACK_TIMER delay.
+            CHECK(transport.sentAt.back() - processedAt <= 3000);
+          }
+        }
+      }
+    }
+  }
+}
+
+void testTimeoutBusGuard() {
+  enum class Failure { kSilence, kMissingQueue, kCorruptQueue, kReceiveError, kLate };
+  for (auto failure : {Failure::kSilence, Failure::kMissingQueue,
+                        Failure::kCorruptQueue, Failure::kReceiveError, Failure::kLate}) {
+    for (bool dmx : {false, true}) {
+      for (uint32_t start : {uint32_t{100000}, uint32_t{0xfffff000}}) {
+        FakeTransport transport;
+        transport.time = start;
+        rdm::Controller controller(transport, kController);
+        if (dmx) { primeDMXRefresh(transport, controller, start); }
+        const bool queued = failure == Failure::kMissingQueue || failure == Failure::kCorruptQueue;
+        const int target = queued ? 2 : 1;
+        int requests = 0;
+        transport.onRequest = [&](const rdm::Message &request) {
+          ++requests;
+          if (queued && requests == 1) {
+            transport.inject(timerReply(request));
+          } else if (failure == Failure::kCorruptQueue) {
+            transport.inject(reply(request));
+            transport.corruptReply();
+          } else if (failure == Failure::kReceiveError) {
+            transport.injectCollision();  // Partial activity with no complete packet.
+          } else if (failure == Failure::kLate) {
+            transport.inject(reply(request), 2900);
+          }
+        };
+        CHECK(controller.get(kDevice, 0x8000, 0, nullptr));
+        CHECK(controller.get(kDevice, 0x8002, 0, nullptr));
+        for (int i = 0; i < 1000 && requests < target; ++i) {
+          transport.advance();
+          controller.poll();
+        }
+        CHECK(requests == target);
+        const uint32_t requestEnd = transport.lastTransmitEnd();
+        const uint32_t timeout = failure == Failure::kSilence ||
+            failure == Failure::kMissingQueue ? 2900 : 35000;
+        const uint8_t frame[] = {0, 128};
+        if (dmx) { CHECK(controller.setDMX(frame, sizeof(frame))); }
+        if (timeout == 35000) {
+          transport.time = requestEnd + 5000;
+          controller.poll();  // Consume bad activity; transport clears its flags.
+          transport.advance();
+          controller.poll();
+        }
+        transport.time = requestEnd + timeout - 1;
+        controller.poll();
+        CHECK(transport.sent.size() == static_cast<size_t>(target));
+        transport.advance(1);
+        controller.poll();  // Recovery, retry, or failure reserves a bus guard.
+        const uint32_t decisionAt = transport.time;
+        transport.time = decisionAt + 2999;
+        controller.poll();
+        CHECK(transport.sent.size() == static_cast<size_t>(target));
+        transport.advance(1);
+        controller.poll();
+        CHECK(transport.sent.size() == static_cast<size_t>(target + 1));
+        CHECK(transport.sentAt.back() - decisionAt >= 3000);
+        CHECK((transport.sent.back()[0] == 0) == dmx);
+      }
+    }
+  }
+}
+
+void testCallbackBusGuard() {
+  for (bool dmx : {false, true}) {
+    for (uint32_t start : {uint32_t{100000}, uint32_t{0xfffff000}}) {
+      FakeTransport transport;
+      transport.time = start;
+      rdm::Controller controller(transport, kController);
+      Completion completion;
+      if (dmx) { primeDMXRefresh(transport, controller, start); }
+      struct Context {
+        rdm::Controller *controller;
+        FakeTransport *transport;
+        Completion *completion;
+        uint32_t cancelledAt;
+      } context{&controller, &transport, &completion, 0};
+      controller.setQueuedMessageCallback(
+          [](const rdm::Message &, bool replay, void *data) {
+            auto &context = *static_cast<Context *>(data);
+            CHECK(!replay);
+            context.transport->advance(2000);  // Foreground processing time.
+            context.cancelledAt = context.transport->time;
+            context.controller->cancel(context.completion);
+          }, &context);
+      int requests = 0, queueReads = 0;
+      transport.onRequest = [&](const rdm::Message &request) {
+        ++requests;
+        if (request.parameter == 0x8000) {
+          transport.inject(timerReply(request));
+          return;
+        }
+        auto response = reply(request);
+        if (request.parameter == rdm::pid::kQueuedMessage) {
+          ++queueReads;
+          response.parameter = 0x8001;
+          response.messageCount = 1;
+        }
+        transport.inject(response);
+      };
+      CHECK(controller.get(kDevice, 0x8000, 0, Completion::completed, &completion));
+      CHECK(controller.get(kDevice, 0x8002, 0, nullptr));
+      for (int i = 0; i < 1000 && requests < 2; ++i) {
+        transport.advance();
+        controller.poll();
+      }
+      CHECK(requests == 2);
+      const uint32_t responseEnd = transport.lastReceiveEnd();
+      transport.time = responseEnd;
+      controller.poll();
+      CHECK(completion.calls == 1 && context.cancelledAt == responseEnd + 2000);
+      CHECK(completion.result.status == rdm::Controller::Status::kCancelled);
+      const uint8_t frame[] = {0, 128};
+      if (dmx) { CHECK(controller.setDMX(frame, sizeof(frame))); }
+      transport.time = context.cancelledAt + 2999;
+      controller.poll();
+      CHECK(transport.sent.size() == 2);
+      transport.advance(1);
+      controller.poll();
+      CHECK(transport.sent.size() == 3);
+      CHECK(transport.sentAt.back() == context.cancelledAt + 3000);
+      run(transport, controller);
+      CHECK(completion.calls == 1 && queueReads == 1);
+    }
+  }
+}
+
 void testDiscoveryReservation() {
   // Check both following traffic types, both sides of micros() wrap, and
   // early success, early collision, silence, and a delayed foreground poll.
@@ -1959,10 +2280,15 @@ int main(int argc, char **argv) {
       {"queued-recovery-limits", testQueuedRecoveryLimits},
       {"queued-recovery-responder", testQueuedRecoveryResponder},
       {"queued-recovery-types", testQueuedRecoveryResponseTypes},
+      {"queued-timer-selectors", testQueuedTimerSelectors},
+      {"empty-queued-replay", testEmptyQueuedReplay},
       {"explicit-queued-overflow", testExplicitQueuedOverflow},
       {"deferred-overflow", testDeferredOverflow},
       {"queue-cancellation", testQueueAndCancellation},
       {"dmx-scheduling", testDMXScheduling},
+      {"continuation-bus-guard", testContinuationBusGuard},
+      {"timeout-bus-guard", testTimeoutBusGuard},
+      {"callback-bus-guard", testCallbackBusGuard},
       {"discovery", testDiscovery},
       {"port-transmit", testPortTransmit},
       {"port-receive", testPortReceive},

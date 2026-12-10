@@ -161,11 +161,26 @@ apply application-specific verification before treating it as confirmation.
 An intentional application `STATUS_GET_LAST_MESSAGE` read is a snapshot request
 and does not set this flag unless automatic recovery was needed.
 
-An empty status reply during recovery provides no cached entry: an explicit
-queue read ends with `kTimeout`, while a deferred operation resumes bounded
-advancing reads after 100ms. Unrelated replay entries use the queued-message
-callback with `queuedReplay` set (or are discarded if none is registered).
-Polling continues without marking the active result as replayed. A cached matching
+Explicit advancing queue reads retain their original ADVISORY, WARNING or
+ERROR selector through `ACK_TIMER` continuations. A timer returned by
+`GET_LAST_MESSAGE` may itself be an old cached timer; it cannot authorize an
+advancing read. Continuing that combination is unsupported for both intentional
+snapshots and automatic recovery: the request ends with `kInvalidResponse`,
+without broadening the selector, advancing the queue, or resending a deferred
+SET. A related decoded timer remains in `Result::response`. An unrelated
+replayed timer is delivered to the queued-message callback if registered,
+then the active request fails without copying that timer into its result.
+Ordinary deferred GET/SET requests still use bounded ADVISORY polling.
+
+An empty status ACK during recovery can be a cached empty reply or indicate
+an unavailable cache; the wire response cannot distinguish them. An explicit
+queue read exposes the decoded empty message with `queuedReplay` and
+`kUncertainResponse`, without claiming cache availability or freshness.
+A deferred operation resumes bounded advancing reads after 100ms because an
+empty status reply cannot confirm the original operation. Intentional, timely
+snapshot reads retain their normal snapshot semantics. Unrelated replay entries
+use the queued-message callback with `queuedReplay` set (or are discarded if
+none is registered). Polling continues without marking the active result as replayed. A cached matching
 reply is returned as uncertain rather than repeatedly advancing the queue in
 search of a supposedly fresher copy. Repeated recovery failures return
 `kTimeout` for silence or `kInvalidResponse` for invalid replies.
@@ -201,6 +216,26 @@ even if a UID or collision is reported earlier. Both DMX and RDM honor the later
 of that reservation and the existing guard. Cancellation preserves outstanding
 response reservations. These are implementation limits; hardware
 validation against the intended E1.20 revision is still required.
+
+The bus guard applies to both DMX and RDM, independently of deferred-request
+eligibility. Completed responses reserve 3ms from the transport's actual
+receive-end timestamp before callbacks or continuations run. For continuations,
+delayed foreground polling does not restart that reservation. Completion and
+cancellation retain their additional guard from foreground processing time.
+Timeouts reserve 3ms from the
+collection decision; invalid or incomplete activity retains the full response
+window even after receive flags are cleared. Raw errors without a packet-end
+timestamp reserve from their detection time. Longer existing reservations,
+including discovery and cancellation guards, are preserved across clock
+rollover. Background DMX remains eligible once the bus guard expires during a
+long `ACK_TIMER` delay, with the existing RDM fairness rule.
+
+For reference, [E1.20-2006 Table 3-2](https://tsp.esta.org/tsp/documents/docs/E1-20RDM_2006.pdf#page=19)
+measures controller spacing from packet end to the next packet start. Its
+post-response minimum is 176us and its missing-response minimum is 3ms from
+the request end. This implementation's 3ms post-response and post-timeout
+guards are intentionally conservative; they are not an assertion that the
+standard requires 3ms after every response.
 
 `setDMX()` copies a frame, including its zero start code, into a separate buffer.
 The scheduler gives overdue DMX priority between RDM transactions and during

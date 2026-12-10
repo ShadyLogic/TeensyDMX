@@ -63,6 +63,8 @@ class Controller final {
   // Explicit queue reads require subdevice 0 and exactly one status byte:
   // kGetLastMessage, kAdvisory, kWarning or kError. Invalid reads return false
   // without enqueueing a request or invoking its completion callback.
+  // ACK_TIMER preserves advancing selectors. GET_LAST_MESSAGE + ACK_TIMER
+  // cannot safely advance the queue and returns kInvalidResponse instead.
   bool get(UID destination, uint16_t parameter, uint16_t subDevice,
            Callback callback, void *context = nullptr,
            const uint8_t *data = nullptr, size_t size = 0);
@@ -104,6 +106,7 @@ class Controller final {
                uint16_t subDevice, const uint8_t *data, size_t size,
                Callback callback, void *context);
   void finish(Status status);
+  void reserveBusUntil(uint32_t deadline);
   void response(const Message &message);
   void requestQueuedMessage(uint32_t delay);
   bool recoverQueuedMessage();

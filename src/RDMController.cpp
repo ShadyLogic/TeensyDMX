@@ -138,6 +138,15 @@ void Controller::sendRequest() {
   state_ = State::kTransmitting;
 }
 
+void Controller::reserveBusUntil(uint32_t deadline) {
+  // All reservations are short relative to half the micros() range. Preserve
+  // a later existing deadline, including one that crosses clock rollover.
+  if (!guard_ || reached(deadline, notBefore_)) {
+    notBefore_ = deadline;
+  }
+  guard_ = true;
+}
+
 void Controller::finish(Status status) {
   // Cancelling the API request cannot cancel a responder already using the
   // wire. Reserve its remaining response window before resuming bus output.
@@ -157,18 +166,14 @@ void Controller::finish(Status status) {
   draining_ = transport_.transmitting();
   drainResponseWait_ = draining_ && waitForCancelledResponse;
   transport_.listenForDiscovery(false);
-  notBefore_ = transport_.now() + kPacketSpacing +
-               (waitForCancelledResponse ? kResponseTimeout : 0);
+  reserveBusUntil(transport_.now() + kPacketSpacing +
+                  (waitForCancelledResponse ? kResponseTimeout : 0));
   if (reserveDiscoveryWindow) {
     // An early UID or collision does not rule out later responder activity.
     // E1.20 Table 3-2 reserves 5.8ms from discovery request EOP to the next
     // controller packet, including turnaround. Preserve any longer guard.
-    const uint32_t deadline = transport_.lastTransmitEnd() + kDiscoveryTimeout;
-    if (!reached(notBefore_, deadline)) {
-      notBefore_ = deadline;
-    }
+    reserveBusUntil(transport_.lastTransmitEnd() + kDiscoveryTimeout);
   }
-  guard_ = true;
   if (callback != nullptr) {
     callback(result_, context);
   }
@@ -186,7 +191,10 @@ void Controller::requestQueuedMessage(uint32_t delay) {
   wireRequest_.parameter = pid::kQueuedMessage;
   wireRequest_.subDevice = 0;
   wireRequest_.dataLength = 1;
-  wireRequest_.data[0] = static_cast<uint8_t>(StatusType::kAdvisory);
+  // Explicit queue reads retain the application's status filter. Ordinary
+  // deferred GET/SET operations collect all queued entries via ADVISORY.
+  wireRequest_.data[0] = isQueuedMessageRequest(active_.message) ?
+      active_.message.data[0] : static_cast<uint8_t>(StatusType::kAdvisory);
   queuedRetries_ = 0;
   recoveringQueue_ = false;
   due_ = transport_.now() + delay;
@@ -226,6 +234,8 @@ void Controller::response(const Message &message) {
       (type == ResponseType::kAck || type == ResponseType::kAckOverflow);
   const bool emptyStatus = statusReply && type == ResponseType::kAck &&
       message.dataLength == 0;
+  const bool replayTimer = queuedReply && type == ResponseType::kAckTimer &&
+      wireRequest_.data[0] == static_cast<uint8_t>(StatusType::kGetLastMessage);
   // Validate control payloads before deciding whether a queue entry belongs to
   // this operation. A malformed unrelated entry is still a protocol error.
   if (((type == ResponseType::kAckTimer || type == ResponseType::kNackReason) &&
@@ -246,15 +256,11 @@ void Controller::response(const Message &message) {
     invalid_ = true;
     return;
   }
-  if (recoveringQueue_ && emptyStatus) {
-    // A responder without a cached reply may return empty status. It provides
-    // no recovered entry to an explicit queue read. Deferred work can still
-    // become available, so resume bounded advancing reads in that case.
-    if (isQueuedMessageRequest(active_.message)) {
-      finish(Status::kTimeout);
-    } else {
-      requestQueuedMessage(kQueuedMessagePollInterval);
-    }
+  if (recoveringQueue_ && emptyStatus && !isQueuedMessageRequest(active_.message)) {
+    // An empty replay may be cached or may indicate no cache. It cannot
+    // confirm deferred work. Explicit reads instead return the uncertain
+    // decoded snapshot through the normal completion path below.
+    requestQueuedMessage(kQueuedMessagePollInterval);
     return;
   }
   if (queuedReply && !isQueuedMessageRequest(active_.message) &&
@@ -271,6 +277,12 @@ void Controller::response(const Message &message) {
         return;
       }
     }
+    if (replayTimer) {
+      // Report an unrelated cached timer once, but do not turn replay into a
+      // new advancing request. The active operation remains unconfirmed.
+      finish(Status::kInvalidResponse);
+      return;
+    }
     // With no advertised entries, wait briefly for the deferred work to finish.
     requestQueuedMessage(message.messageCount == 0 ?
                          kQueuedMessagePollInterval : kPacketSpacing);
@@ -285,11 +297,13 @@ void Controller::response(const Message &message) {
   result_.response = message;
   if ((type == ResponseType::kAckOverflow &&
        (isQueuedMessageRequest(active_.message) || recoveringQueue_)) ||
-      (overflow_ && type == ResponseType::kAckTimer)) {
+      (overflow_ && type == ResponseType::kAckTimer) || replayTimer) {
     // An explicit queue read lacks the original PID's request parameters, so
     // it cannot safely continue that overflow transfer. A recovered fragment
     // may also belong to an older transfer. Nor may ACK_TIMER switch an
-    // existing transfer to QUEUED_MESSAGE midway through its data.
+    // existing transfer to QUEUED_MESSAGE midway through its data. A timer
+    // returned by GET_LAST_MESSAGE is a snapshot, not permission to advance;
+    // that continuation is unsupported for both explicit and recovery reads.
     finish(Status::kInvalidResponse);
     return;
   }
@@ -365,10 +379,9 @@ void Controller::poll() {
     }
     dmxTransmitting_ = false;
     draining_ = false;
-    notBefore_ = transport_.lastTransmitEnd() + kPacketSpacing +
-                 (drainResponseWait_ ? kResponseTimeout : 0);
+    reserveBusUntil(transport_.lastTransmitEnd() + kPacketSpacing +
+                    (drainResponseWait_ ? kResponseTimeout : 0));
     drainResponseWait_ = false;
-    guard_ = true;
   }
   if (state_ != State::kIdle && time - started_ >= kTransactionTimeout &&
       !transport_.transmitting()) {
@@ -390,6 +403,14 @@ void Controller::poll() {
     const size_t size = transport_.receive(packet_, sizeof(packet_), &error);
     const bool tooLong = size > 0 &&
         transport_.lastReceiveEnd() - waitStarted_ > kResponseTimeout;
+    if (size > 0) {
+      // Packet spacing is a bus constraint, separate from RDM eligibility.
+      // Establish it before callbacks or any continuation can enable DMX.
+      reserveBusUntil(transport_.lastReceiveEnd() + kPacketSpacing);
+    } else if (error) {
+      // Raw errors need not have an end-of-packet timestamp.
+      reserveBusUntil(time + kPacketSpacing);
+    }
     invalid_ |= error || late || tooLong;
     if (discoveryBranch()) {
       if (size > 0 || error) {
@@ -416,12 +437,19 @@ void Controller::poll() {
     const bool broadcast = (wireRequest_.destination.isBroadcast() ||
                             wireRequest_.subDevice == 0xffff) &&
                            !discoveryBranch();
+    // Invalid activity remains activity after receive() clears the transport's
+    // flags. Do not collapse an incomplete/corrupt response window to silence.
+    const uint32_t receiveTimeout = discoveryBranch() ?
+        kDiscoveryTimeout : kResponseTimeout;
     const uint32_t timeout = broadcast ? kBroadcastWait :
-        (started ? (discoveryBranch() ? kDiscoveryTimeout : kResponseTimeout) :
-                   kResponseStartTimeout + kReceiveDetectionAllowance);
+        (started || invalid_ ? receiveTimeout :
+                              kResponseStartTimeout + kReceiveDetectionAllowance);
     if (time - waitStarted_ < timeout) {
       return;
     }
+    // Silence and incomplete/invalid activity finish collection at this
+    // decision point. Both DMX and RDM must wait through the following guard.
+    reserveBusUntil(time + kPacketSpacing);
     if (broadcast) {
       finish(Status::kBroadcast);
     } else if (isQueuedMessageRequest(wireRequest_)) {

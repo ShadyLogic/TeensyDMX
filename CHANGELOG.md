@@ -44,6 +44,19 @@ and this project adheres to
 * Made `Sender` and `Receiver` movable.
 
 ### Fixed
+* Enforce the RDM bus guard for both DMX and RDM during continuations, recovery
+  and retries. Use actual receive-end timestamps for complete responses,
+  retain response windows after invalid activity, and preserve longer existing
+  reservations. Long ACK_TIMER delays still permit background DMX after the
+  guard expires. See [#14](https://github.com/ShadyLogic/TeensyDMX/issues/14).
+* Preserve explicit queue filters through ACK_TIMER and reject unsupported
+  GET_LAST_MESSAGE/timer continuations instead of silently advancing the queue.
+  Applies to intentional snapshots and automatic recovery. See
+  [#15](https://github.com/ShadyLogic/TeensyDMX/issues/15).
+* Return recovered empty queue responses with their decoded message,
+  `queuedReplay` and `kUncertainResponse`. A cached empty reply and an unavailable
+  cache are indistinguishable on wire; deferred work continues bounded polling.
+  See [#16](https://github.com/ShadyLogic/TeensyDMX/issues/16).
 * Reject explicit RDM `GET:QUEUED_MESSAGE` requests before enqueue unless they
   target the root device and contain exactly one supported selector byte.
   Invalid requests leave queue capacity and completion callbacks untouched.
